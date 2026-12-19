@@ -28,12 +28,14 @@ class ChatReverbService {
   final _statuses = StreamController<String>.broadcast();
 
   final _readReceipts = StreamController<Map<String, dynamic>>.broadcast();
+  final _typings = StreamController<Map<String, dynamic>>.broadcast();
 
   Stream<Map<String, dynamic>> get messages => _messages.stream;
 
   Stream<String> get statuses => _statuses.stream;
 
   Stream<Map<String, dynamic>> get readReceipts => _readReceipts.stream;
+  Stream<Map<String, dynamic>> get typings => _typings.stream;
 
   String get channelName => 'private-packing-chat.$chatId';
 
@@ -219,6 +221,19 @@ class ChatReverbService {
       final channel = frame['channel']?.toString() ?? '';
       final data = _decodeData(frame['data']);
 
+      // Nama event bisa berawalan titik atau namespace ketika konfigurasi
+      // broadcast berubah; jangan abaikan indikator typing secara diam-diam.
+      final normalizedEvent = eventName.startsWith('.') ? eventName.substring(1) : eventName;
+      if (normalizedEvent.endsWith('chat.typing') ||
+          normalizedEvent.endsWith('ChatKlarifikasiTyping')) {
+        if (channel == channelName && !_typings.isClosed) {
+          _log('Event typing diterima: $data');
+          _typings.add(data);
+        } else {
+          _log('Event typing bukan channel aktif: $channel');
+        }
+        return;
+      }
       switch (eventName) {
         case 'pusher:connection_established':
           final socketId = data['socket_id']?.toString();
@@ -417,6 +432,7 @@ class ChatReverbService {
 
     await _messages.close();
     await _readReceipts.close();
+    await _typings.close();
     await _statuses.close();
   }
 }

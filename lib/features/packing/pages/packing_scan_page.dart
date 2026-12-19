@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
@@ -48,6 +49,19 @@ class _PackingScanPageState extends State<PackingScanPage>
   bool _loadingReady = true;
   bool processing = false;
   int _loadSequence = 0;
+  CancelToken? _readyCancelToken;
+  bool _readyRequestRunning = false;
+
+  void _cancelReadyRequest() {
+    ++_loadSequence;
+    final hadRequest = _readyRequestRunning;
+    _readyCancelToken?.cancel('Tab scanner tidak aktif');
+    _readyCancelToken = null;
+    _readyRequestRunning = false;
+    if (kProfileMode && hadRequest) {
+      debugPrint('[ScannerPerf] antrean: dibatalkan (tab/background)');
+    }
+  }
 
   static Map<String, dynamic> _map(Object? value) =>
       value is Map ? Map<String, dynamic>.from(value) : <String, dynamic>{};
@@ -94,9 +108,17 @@ class _PackingScanPageState extends State<PackingScanPage>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _initialize();
+    _syncRefreshTimer();
+  }
+
+  // Tidak jadwalkan polling ketika tab Scanner tersembunyi / app background.
+  void _syncRefreshTimer() {
+    _refreshTimer?.cancel();
+    _refreshTimer = null;
+    if (!mounted || !widget.isActive || !_appResumed) return;
     _refreshTimer = Timer.periodic(const Duration(seconds: 30), (_) {
       if (mounted && widget.isActive && _appResumed &&
-          !processing && _token != null) {
+          !processing && !_loadingReady && _token != null) {
         _loadReady(silent: true);
       }
     });
@@ -105,10 +127,14 @@ class _PackingScanPageState extends State<PackingScanPage>
   @override
   void didUpdateWidget(covariant PackingScanPage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.isActive && !widget.isActive) {
-      unawaited(_closeCamera());
-    } else if (!oldWidget.isActive && widget.isActive && _token != null) {
-      _loadReady(silent: true);
+    if (oldWidget.isActive != widget.isActive) {
+      _syncRefreshTimer();
+      if (!widget.isActive) {
+        _cancelReadyRequest();
+        unawaited(_closeCamera());
+      } else if (_token != null) {
+        _loadReady(silent: _readyError == null && !_loadingReady);
+      }
     }
   }
 
@@ -116,6 +142,7 @@ class _PackingScanPageState extends State<PackingScanPage>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _appResumed = true;
+      _syncRefreshTimer();
       if (widget.isActive && _token != null) _loadReady(silent: true);
       // Setelah kembali dari background, kamera tetap mati sampai tombol diklik.
     } else if (state == AppLifecycleState.inactive ||
@@ -123,6 +150,8 @@ class _PackingScanPageState extends State<PackingScanPage>
         state == AppLifecycleState.detached ||
         state == AppLifecycleState.hidden) {
       _appResumed = false;
+      _syncRefreshTimer();
+      _cancelReadyRequest();
       unawaited(_closeCamera());
     }
   }
@@ -175,7 +204,8 @@ class _PackingScanPageState extends State<PackingScanPage>
       if (!mounted) return;
       _token = token;
       _platform = platform?.toLowerCase();
-      await _loadReady();
+      // IndexedStack dapat memasang tab sebelum terlihat. Tunda request awal.
+      if (widget.isActive && _appResumed) await _loadReady();
     } catch (error) {
       if (!mounted) return;
       setState(() {
@@ -186,8 +216,16 @@ class _PackingScanPageState extends State<PackingScanPage>
   }
 
   Future<void> _loadReady({bool silent = false}) async {
-    if (_token == null) return;
+    if (_token == null || !mounted || !widget.isActive || !_appResumed) return;
+    // Polling tidak menggandakan permintaan yang masih berjalan.
+    // Refresh manual boleh mengganti permintaan lama.
+    if (silent && _readyRequestRunning) return;
+    _readyCancelToken?.cancel('Digantikan permintaan terbaru');
+    final cancelToken = CancelToken();
+    _readyCancelToken = cancelToken;
+    _readyRequestRunning = true;
     final requestId = ++_loadSequence;
+    final watch = Stopwatch()..start();
     if (!silent) {
       setState(() {
         _loadingReady = true;
@@ -198,6 +236,7 @@ class _PackingScanPageState extends State<PackingScanPage>
       final response = await ApiClient.dio.get<dynamic>(
         '/packing/antrian/ready',
         options: _authOptions,
+        cancelToken: cancelToken,
       );
       final payload = _map(response.data);
       if (payload['success'] != true) {
@@ -212,7 +251,13 @@ class _PackingScanPageState extends State<PackingScanPage>
         return _platform != 'marketplace' ||
             _text(item['platform']).toLowerCase() != 'meta';
       }).toList();
-      if (!mounted || requestId != _loadSequence) return;
+      if (!mounted || !widget.isActive || !_appResumed ||
+          cancelToken.isCancelled || requestId != _loadSequence) {
+        return;
+      }
+      if (kProfileMode) {
+        debugPrint('[ScannerPerf] antrean: ${watch.elapsedMilliseconds}ms; rows=${items.length}; silent=$silent');
+      }
       setState(() {
         _readyOrders
           ..clear()
@@ -220,14 +265,20 @@ class _PackingScanPageState extends State<PackingScanPage>
         _readyError = null;
       });
     } catch (error) {
-      if (!mounted || requestId != _loadSequence) return;
+      if (error is DioException && CancelToken.isCancel(error)) return;
+      if (!mounted || !widget.isActive || !_appResumed ||
+          requestId != _loadSequence) {
+        return;
+      }
       setState(() {
         _readyOrders.clear();
         _readyError = _errorMessage(error);
       });
     } finally {
-      if (mounted && requestId == _loadSequence) {
-        setState(() => _loadingReady = false);
+      if (requestId == _loadSequence) {
+        _readyRequestRunning = false;
+        _readyCancelToken = null;
+        if (mounted) setState(() => _loadingReady = false);
       }
     }
   }
@@ -267,12 +318,17 @@ class _PackingScanPageState extends State<PackingScanPage>
     // selesai, baik berhasil, gagal, ditolak, maupun dibatalkan.
     // Input manual tidak menyalakan kamera yang sebelumnya mati.
     final bool resumeCameraAfterScan = _scanBusy;
+    final scanWatch = Stopwatch()..start();
+    final lookupWatch = Stopwatch()..start();
     setState(() => processing = true);
     try {
       final response = await ApiClient.dio.get<dynamic>(
         '/packing/scan/${Uri.encodeComponent(resi)}',
         options: _authOptions,
       );
+      if (kProfileMode) {
+        debugPrint('[ScannerPerf] scan: lookup=${lookupWatch.elapsedMilliseconds}ms');
+      }
       final payload = _map(response.data);
       if (payload['success'] != true) {
         throw Exception(_text(payload['message'], fallback: 'Resi tidak ditemukan.'));
@@ -326,10 +382,14 @@ class _PackingScanPageState extends State<PackingScanPage>
 
       // Validasi status, duplikasi scan, dan kesiapan paket wajib
       // dipastikan pada backend sebelum mengubah status.
+      final patchWatch = Stopwatch()..start();
       final updateResponse = await ApiClient.dio.patch<dynamic>(
         '/packing/scan/update/${Uri.encodeComponent(noPesanan)}',
         options: _authOptions,
       );
+      if (kProfileMode) {
+        debugPrint('[ScannerPerf] scan: update=${patchWatch.elapsedMilliseconds}ms');
+      }
       final result = _map(updateResponse.data);
       if (result['success'] != true) {
         throw Exception(_text(result['message'], fallback: 'Gagal memproses pengiriman.'));
@@ -349,6 +409,9 @@ class _PackingScanPageState extends State<PackingScanPage>
     } catch (error) {
       message(_errorMessage(error), isError: true);
     } finally {
+      if (kProfileMode) {
+        debugPrint('[ScannerPerf] scan: selesai total=${scanWatch.elapsedMilliseconds}ms (termasuk dialog)');
+      }
       if (mounted) {
         setState(() => processing = false);
         if (resumeCameraAfterScan && widget.isActive && _appResumed) {
@@ -599,6 +662,7 @@ class _PackingScanPageState extends State<PackingScanPage>
     WidgetsBinding.instance.removeObserver(this);
     _refreshTimer?.cancel();
     _cameraRequested = false;
+    _readyCancelToken?.cancel('Scanner ditutup');
     _loadSequence++;
     resiController.dispose();
     _scannerController.dispose();

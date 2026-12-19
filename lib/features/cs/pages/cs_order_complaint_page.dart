@@ -5,7 +5,7 @@ import 'package:dio/dio.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter_image_compress/flutter_image_compress.dart';
 import 'package:path_provider/path_provider.dart';
-import 'package:video_compress/video_compress.dart';
+import 'package:video_compress_next/video_compress_next.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:video_player/video_player.dart';
@@ -51,6 +51,7 @@ class _CsOrderComplaintPageState extends State<CsOrderComplaintPage> {
   Map<String, dynamic>? _detail;
   bool _loading = true;
   bool _sending = false;
+  double? _uploadProgress;
   bool _processingFiles = false;
   String? _processingLabel;
   String? _error;
@@ -155,7 +156,35 @@ class _CsOrderComplaintPageState extends State<CsOrderComplaintPage> {
       if (!mounted) {
         return;
       }
-      setState(() => _detail = _asMap(body['data']));
+      // DIAGNOSTIK: periksa metadata bukti dari API tanpa mencetak token/URL.
+      final detail = _asMap(body['data']);
+      final rawEvidence = detail['bukti'];
+      if (rawEvidence is List) {
+        debugPrint('[BUKTI KOMPLAIN] jumlah=${rawEvidence.length}');
+        for (var i = 0; i < rawEvidence.length; i++) {
+          final item = _asMap(rawEvidence[i]);
+          final rawPath = '${item['path'] ?? ''}';
+          final uri = Uri.tryParse(rawPath);
+          final path = uri?.queryParameters['path'] ?? uri?.path ?? rawPath;
+          final extension = RegExp(r'\.([a-zA-Z0-9]+)$')
+              .firstMatch(path)
+              ?.group(1)
+              ?.toLowerCase();
+          debugPrint(
+            '[BUKTI KOMPLAIN] index=$i '
+            'fields=${item.keys.toList()} '
+            'extension=${extension ?? '-'} '
+            'tipe=${item['type'] ?? item['mime_type'] ?? '-'} '
+            'punya_path=${rawPath.isNotEmpty} '
+            'url_http=${uri?.scheme == 'https' || uri?.scheme == 'http'}',
+          );
+        }
+      } else {
+        debugPrint(
+          '[BUKTI KOMPLAIN] bukti bukan List: ${rawEvidence.runtimeType}',
+        );
+      }
+      setState(() => _detail = detail);
     } catch (error) {
       if (!mounted) {
         return;
@@ -194,7 +223,14 @@ class _CsOrderComplaintPageState extends State<CsOrderComplaintPage> {
       );
     }
     final bytes = await originalFile.length();
+    if (bytes == 0) {
+      throw StateError('Berkas ${original.name} kosong. Pilih ulang.');
+    }
     if (bytes <= _maxBytes) {
+      if (_isVideoFile(original.name) &&
+          await _validVideoDuration(source) == null) {
+        throw StateError('Video tidak valid atau berdurasi 0 detik.');
+      }
       return _ComplaintAttachment(
         name: original.name,
         size: bytes,
@@ -247,48 +283,110 @@ class _CsOrderComplaintPageState extends State<CsOrderComplaintPage> {
     return null;
   }
 
+  // Periksa video menggunakan decoder Android, bukan hanya metadata kompresor.
+  // Video berdurasi 0 detik atau hanya berisi thumbnail tidak boleh di-upload.
+  Future<Duration?> _validVideoDuration(String path) async {
+    VideoPlayerController? controller;
+    try {
+      controller = VideoPlayerController.file(File(path));
+      await controller.initialize();
+      final value = controller.value;
+      if (!value.isInitialized || value.hasError ||
+          value.duration <= Duration.zero ||
+          value.size.width <= 0 || value.size.height <= 0) {
+        return null;
+      }
+      return value.duration;
+    } catch (error) {
+      debugPrint('[KOMPLAIN VALIDASI VIDEO] gagal: ${error.runtimeType}');
+      return null;
+    } finally {
+      await controller?.dispose();
+    }
+  }
+
   Future<_ComplaintAttachment?> _compressVideo(PlatformFile original) async {
-    // Tidak memberikan startTime maupun duration: seluruh durasi dipertahankan.
-    // Audio tetap disertakan. Menurunkan resolusi/bitrate jika diperlukan.
-    final originalInfo = await VideoCompress.getMediaInfo(original.path!);
-    final qualities = <VideoQuality>[
-      VideoQuality.Res960x540Quality,
-      VideoQuality.Res640x480Quality,
-      VideoQuality.LowQuality,
+    final source = original.path!;
+    final originalDuration = await _validVideoDuration(source);
+    if (originalDuration == null) {
+      throw StateError('Video asli tidak valid atau durasinya 0 detik.');
+    }
+    final seconds = originalDuration.inMilliseconds / 1000.0;
+    // Sisakan ruang untuk audio AAC dan overhead MP4; bitrate bersifat target.
+    // 4,4 MiB, bukan 5 MiB persis, agar tidak mudah melewati batas Laravel.
+    const targetBytes = 4.4 * 1024 * 1024;
+    const audioBudgetBps = 96000;
+    final totalBudgetBps = (targetBytes * 8 / seconds).floor();
+    final budgetVideoBps = (totalBudgetBps - audioBudgetBps).clamp(90000, 1600000);
+    // Prioritaskan konfigurasi yang sudah terbukti berhasil pada perangkat uji:
+    // video ~59,8 detik menghasilkan 4.835.687 byte dalam ~20 detik.
+    // Bitrate adalah target; encoder perangkat dapat menaikkan nilai aktual.
+    // Jika masih >5 MiB pada video lain, coba opsi lebih rendah.
+    final attempts = <(int, int, double)>[
+      (480, 270, 0.62),
+      (480, 270, 0.48),
+      (360, 202, 0.40),
     ];
-    for (final quality in qualities) {
-      final result = await VideoCompress.compressVideo(
-        original.path!,
-        quality: quality,
-        deleteOrigin: false,
-        includeAudio: true,
-      );
-      final outputPath = result?.path;
-      if (outputPath == null || outputPath.isEmpty) {
-        continue;
-      }
-      final compressed = File(outputPath);
-      if (!await compressed.exists()) {
-        continue;
-      }
-      final bytes = await compressed.length();
-      // Cek durasi agar tidak ada video terpotong. Toleransi 1 detik untuk
-      // perbedaan pembulatan metadata codec.
-      final originalDuration = originalInfo.duration;
-      final outputDuration = result?.duration;
-      if (originalDuration != null &&
-          outputDuration != null &&
-          (originalDuration - outputDuration).abs() > 1000) {
-        continue;
-      }
-      if (bytes > 0 && bytes <= _maxBytes) {
+    for (var i = 0; i < attempts.length; i++) {
+      final (longSide, shortSide, factor) = attempts[i];
+      final bitrate = (budgetVideoBps * factor).round();
+      final cache = await getTemporaryDirectory();
+      final outputPath = '${cache.path}/komplain_media3_'
+          '${DateTime.now().microsecondsSinceEpoch}_$i.mp4';
+      final stopwatch = Stopwatch()..start();
+      try {
+        debugPrint('[KOMPLAIN MEDIA3] percobaan=${i + 1} '
+            'resolusi=${longSide}x$shortSide bitrate=$bitrate '
+            'asli=${originalDuration.inMilliseconds}ms');
+        final task = VideoCompressor.compress(
+          source,
+          options: CompressOptions(
+            maxLongSide: longSide,
+            maxShortSide: shortSide,
+            videoBitrate: bitrate,
+            maxFrameRate: 24,
+            includeAudio: true,
+            codec: VideoCodec.h264,
+            outputPath: outputPath,
+            deleteOrigin: false,
+          ),
+        );
+        final result = await task.result;
+        final produced = File(result.path);
+        if (!await produced.exists()) {
+          debugPrint('[KOMPLAIN MEDIA3] file hasil tidak ditemukan');
+          continue;
+        }
+        final bytes = await produced.length();
+        final duration = await _validVideoDuration(produced.path);
+        final differentMs = duration == null
+            ? -1
+            : (originalDuration - duration).inMilliseconds.abs();
+        debugPrint('[KOMPLAIN MEDIA3] ukuran=$bytes '
+            'durasi=${duration?.inMilliseconds ?? 0}ms '
+            'selisih=${differentMs}ms '
+            'waktu=${stopwatch.elapsed.inSeconds}s');
+        if (bytes <= 0 || bytes > _maxBytes ||
+            duration == null || differentMs > 1000) {
+          if (await produced.exists()) await produced.delete();
+          continue;
+        }
+        // File output tetap berada di cache aplikasi hingga dikirim.
         return _ComplaintAttachment(
           name: '${_basename(original.name)}_compressed.mp4',
           size: bytes,
-          path: outputPath,
+          path: produced.path,
         );
+      } catch (error, stackTrace) {
+        debugPrint('[KOMPLAIN MEDIA3] gagal pada ${stopwatch.elapsed.inSeconds}s: $error');
+        debugPrintStack(stackTrace: stackTrace);
+        final output = File(outputPath);
+        if (await output.exists()) await output.delete();
+      } finally {
+        stopwatch.stop();
       }
     }
+    debugPrint('[KOMPLAIN MEDIA3] tidak ada output valid <= 5 MB');
     return null;
   }
 
@@ -337,7 +435,9 @@ class _CsOrderComplaintPageState extends State<CsOrderComplaintPage> {
           } else {
             additions.add(prepared);
           }
-        } catch (_) {
+        } catch (error, stackTrace) {
+          debugPrint('[KOMPLAIN FILE] ${original.name}: $error');
+          debugPrintStack(stackTrace: stackTrace);
           failed.add(original.name);
         }
       }
@@ -351,7 +451,9 @@ class _CsOrderComplaintPageState extends State<CsOrderComplaintPage> {
           'Pilih foto/video yang lebih kecil atau coba rekam ulang.',
         );
       }
-    } catch (_) {
+    } catch (error, stackTrace) {
+      debugPrint('[KOMPLAIN PICKER] $error');
+      debugPrintStack(stackTrace: stackTrace);
       _snack('Tidak bisa memilih atau memproses bukti. Silakan coba lagi.');
     } finally {
       if (mounted) {
@@ -364,7 +466,14 @@ class _CsOrderComplaintPageState extends State<CsOrderComplaintPage> {
   }
 
   Future<void> _submit() async {
-    if (_sending || _processingFiles) {
+    if (_sending || _processingFiles || _loading || _error != null) {
+      return;
+    }
+    final order = _asMap(_detail?['pesanan']);
+    final existing = _detail?['bukti'];
+    if ('${order['pengajuanKomplain'] ?? ''}'.trim().isNotEmpty ||
+        (existing is List && existing.isNotEmpty)) {
+      _snack('Komplain sudah tercatat. Periksa status dan bukti yang tersedia.');
       return;
     }
     if (_files.isEmpty) {
@@ -392,7 +501,10 @@ class _CsOrderComplaintPageState extends State<CsOrderComplaintPage> {
     );
     if (confirmed != true || !mounted) return;
 
-    setState(() => _sending = true);
+    setState(() {
+      _sending = true;
+      _uploadProgress = null;
+    });
     try {
       final token = await _token();
       final form = FormData();
@@ -400,9 +512,22 @@ class _CsOrderComplaintPageState extends State<CsOrderComplaintPage> {
       final note = _keterangan.text.trim();
       if (note.isNotEmpty) form.fields.add(MapEntry('keterangan', note));
       for (final file in _files) {
-        if (file.size > _maxBytes || file.size <= 0) {
-          throw StateError('Ukuran bukti harus maksimal 5 MB per berkas.');
+        final localFile = File(file.path);
+        if (!await localFile.exists()) {
+          throw StateError('Berkas ${file.name} tidak ditemukan. Pilih ulang.');
         }
+        final actualSize = await localFile.length();
+        if (actualSize <= 0 || actualSize > _maxBytes) {
+          throw StateError('Ukuran ${file.name} harus lebih dari 0 dan maksimal 5 MB.');
+        }
+        if (_isVideoFile(file.name)) {
+          final duration = await _validVideoDuration(file.path);
+          if (duration == null) {
+            throw StateError('Video ${file.name} tidak valid atau durasinya 0 detik.');
+          }
+          debugPrint('[KOMPLAIN UPLOAD] video durasi=${duration.inMilliseconds}ms');
+        }
+        debugPrint('[KOMPLAIN UPLOAD] jenis=${_isVideoFile(file.name) ? 'video' : 'foto'} ukuran=$actualSize');
         final path = file.path;
         form.files.add(
           MapEntry(
@@ -414,6 +539,14 @@ class _CsOrderComplaintPageState extends State<CsOrderComplaintPage> {
       final response = await ApiClient.dio.post<dynamic>(
         '/pesanan/komplain',
         data: form,
+        onSendProgress: (sent, total) {
+          if (!mounted || total <= 0) return;
+          final progress = (sent / total).clamp(0.0, 1.0).toDouble();
+          if (_uploadProgress == null ||
+              progress == 1 || progress - _uploadProgress! >= 0.01) {
+            setState(() => _uploadProgress = progress);
+          }
+        },
         options: Options(
           headers: {
             'Authorization': 'Bearer $token',
@@ -431,6 +564,12 @@ class _CsOrderComplaintPageState extends State<CsOrderComplaintPage> {
           'Pengajuan komplain belum dapat dipastikan.',
         );
       }
+      final saved = body['data'];
+      if (saved is List && saved.length != _files.length) {
+        debugPrint('[KOMPLAIN UPLOAD] jumlah_dikirim=${_files.length} jumlah_tercatat=${saved.length}');
+        throw const FormatException('Jumlah bukti tersimpan tidak sesuai dengan jumlah yang dikirim.');
+      }
+      debugPrint('[KOMPLAIN UPLOAD] respons sukses, jumlah_tercatat=${saved is List ? saved.length : 'tidak tersedia'}');
       if (!mounted) {
         return;
       }
@@ -467,7 +606,12 @@ class _CsOrderComplaintPageState extends State<CsOrderComplaintPage> {
       );
       await _load();
     } finally {
-      if (mounted) setState(() => _sending = false);
+      if (mounted) {
+        setState(() {
+          _sending = false;
+          _uploadProgress = null;
+        });
+      }
     }
   }
 
@@ -592,7 +736,16 @@ class _CsOrderComplaintPageState extends State<CsOrderComplaintPage> {
     return RegExp(r'\.(mp4|mov)$', caseSensitive: false).hasMatch(path);
   }
 
-  Future<void> _openEvidence(String url, bool video) async {
+  bool _isVideoEvidence(Map<String, dynamic> item) {
+    final type = '${item['mime_type'] ?? item['type'] ?? ''}'.toLowerCase();
+    if (type == 'video' || type.startsWith('video/')) return true;
+    if (type == 'image' || type.startsWith('image/')) return false;
+    final extension = '${item['extension'] ?? ''}'.toLowerCase();
+    if (extension == 'mp4' || extension == 'mov') return true;
+    return _isVideo('${item['path'] ?? ''}');
+  }
+
+  Future<void> _openEvidence(String url, bool video, {bool local = false}) async {
     await showDialog<void>(
       context: context,
       builder: (_) => Dialog(
@@ -618,9 +771,19 @@ class _CsOrderComplaintPageState extends State<CsOrderComplaintPage> {
               ),
               Flexible(
                 child: video
-                    ? _ComplaintVideo(url: url)
+                    ? _ComplaintVideo(url: url, local: local)
                     : InteractiveViewer(
-                        child: Image.network(
+                        child: local
+                            ? Image.file(
+                                File(url),
+                                fit: BoxFit.contain,
+                                errorBuilder: (context, error, stackTrace) =>
+                                    const Padding(
+                                      padding: EdgeInsets.all(25),
+                                      child: Text('Foto tidak dapat dibuka.'),
+                                    ),
+                              )
+                            : Image.network(
                           url,
                           fit: BoxFit.contain,
                           errorBuilder: (context, error, stackTrace) =>
@@ -650,7 +813,12 @@ class _CsOrderComplaintPageState extends State<CsOrderComplaintPage> {
     final status = '${order['pengajuanKomplain'] ?? ''}';
     final statusColor = _statusColor(status);
     final busy = _sending || _processingFiles;
-    final canSubmit = status.isEmpty && !_loading && _error == null;
+    final hasComplaint = status.isNotEmpty || evidence.isNotEmpty;
+    final canSubmit = !hasComplaint && !_loading && _error == null;
+    final photoCount = _files.where((f) => !_isVideoFile(f.name)).length;
+    final videoCount = _files.length - photoCount;
+    final totalMB = _files.fold<int>(0, (sum, file) => sum + file.size) /
+        (1024 * 1024);
 
     return Scaffold(
       backgroundColor: const Color(0xFFF5F7FA),
@@ -677,13 +845,9 @@ class _CsOrderComplaintPageState extends State<CsOrderComplaintPage> {
           padding: EdgeInsets.zero,
           children: [
             Container(
-              padding: const EdgeInsets.fromLTRB(18, 18, 18, 25),
+              padding: const EdgeInsets.fromLTRB(18, 12, 18, 16),
               decoration: const BoxDecoration(
-                gradient: LinearGradient(
-                  colors: [Color(0xFF103961), Color(0xFF145B91)],
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                ),
+                color: AppTheme.navy,
                 borderRadius: BorderRadius.vertical(
                   bottom: Radius.circular(24),
                 ),
@@ -735,8 +899,12 @@ class _CsOrderComplaintPageState extends State<CsOrderComplaintPage> {
                         const SizedBox(width: 9),
                         Expanded(
                           child: Text(
-                            status.isEmpty
-                                ? 'Belum ada pengajuan komplain'
+                            _loading
+                                ? 'Memuat status...'
+                                : _error != null
+                                ? 'Status belum dapat diperiksa'
+                                : status.isEmpty && evidence.isNotEmpty
+                                ? 'Bukti tercatat • status belum tersedia'
                                 : _statusText(status),
                             style: const TextStyle(
                               color: Colors.white,
@@ -883,7 +1051,8 @@ class _CsOrderComplaintPageState extends State<CsOrderComplaintPage> {
                         ),
                       ),
                     ),
-                  _card(
+                  if (hasComplaint)
+                    _card(
                     title: 'Bukti Komplain',
                     icon: Icons.perm_media_outlined,
                     subtitle: '${evidence.length} bukti yang sudah tercatat',
@@ -927,7 +1096,7 @@ class _CsOrderComplaintPageState extends State<CsOrderComplaintPage> {
                                   if (url.isEmpty) {
                                     return const SizedBox.shrink();
                                   }
-                                  final isVideo = _isVideo(url);
+                                  final isVideo = _isVideoEvidence(item);
                                   return InkWell(
                                     onTap: () => _openEvidence(url, isVideo),
                                     borderRadius: BorderRadius.circular(12),
@@ -1049,7 +1218,8 @@ class _CsOrderComplaintPageState extends State<CsOrderComplaintPage> {
                             ),
                           ),
                           const SizedBox(height: 5),
-                          InkWell(
+                          if (_files.isEmpty)
+                            InkWell(
                             onTap: busy ? null : _pickFiles,
                             borderRadius: BorderRadius.circular(14),
                             child: Container(
@@ -1132,7 +1302,7 @@ class _CsOrderComplaintPageState extends State<CsOrderComplaintPage> {
                               children: [
                                 Expanded(
                                   child: Text(
-                                    'Bukti dipilih (${_files.length})',
+                                    '${_files.length} bukti dipilih',
                                     style: const TextStyle(
                                       fontSize: 13,
                                       fontWeight: FontWeight.bold,
@@ -1146,6 +1316,16 @@ class _CsOrderComplaintPageState extends State<CsOrderComplaintPage> {
                                   label: const Text('Tambah lagi'),
                                 ),
                               ],
+                            ),
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 10),
+                              child: Text(
+                                '$photoCount foto • $videoCount video • '
+                                '${totalMB.toStringAsFixed(2)} MB',
+                                style: const TextStyle(
+                                  fontSize: 12, color: Color(0xFF718096),
+                                ),
+                              ),
                             ),
                             ..._files.asMap().entries.map((entry) {
                               final file = entry.value;
@@ -1162,7 +1342,11 @@ class _CsOrderComplaintPageState extends State<CsOrderComplaintPage> {
                                 ),
                                 child: Row(
                                   children: [
-                                    ClipRRect(
+                                    InkWell(
+                                      onTap: busy ? null : () =>
+                                          _openEvidence(file.path, isVideo, local: true),
+                                      borderRadius: BorderRadius.circular(9),
+                                      child: ClipRRect(
                                       borderRadius: BorderRadius.circular(9),
                                       child: SizedBox(
                                         width: 48,
@@ -1195,6 +1379,7 @@ class _CsOrderComplaintPageState extends State<CsOrderComplaintPage> {
                                                     ),
                                               ),
                                       ),
+                                    ),
                                     ),
                                     const SizedBox(width: 10),
                                     Expanded(
@@ -1239,11 +1424,24 @@ class _CsOrderComplaintPageState extends State<CsOrderComplaintPage> {
                               );
                             }),
                           ],
+                          if (_sending) ...[
+                            const SizedBox(height: 12),
+                            LinearProgressIndicator(value: _uploadProgress),
+                            const SizedBox(height: 6),
+                            Text(
+                              _uploadProgress == null
+                                  ? 'Menyiapkan pengiriman...'
+                                  : _uploadProgress! >= 1
+                                  ? 'Berkas terkirim, menunggu konfirmasi server...'
+                                  : 'Mengirim bukti: ${(_uploadProgress! * 100).round()}%',
+                              style: const TextStyle(fontSize: 12),
+                            ),
+                          ],
                           const SizedBox(height: 18),
                           SizedBox(
                             width: double.infinity,
                             child: FilledButton.icon(
-                              onPressed: busy ? null : _submit,
+                              onPressed: busy || _files.isEmpty ? null : _submit,
                               style: FilledButton.styleFrom(
                                 backgroundColor: AppTheme.primary,
                                 padding: const EdgeInsets.symmetric(
@@ -1266,14 +1464,14 @@ class _CsOrderComplaintPageState extends State<CsOrderComplaintPage> {
                               label: Text(
                                 _sending
                                     ? 'Mengirim komplain...'
-                                    : 'Kirim Pengajuan Komplain',
+                                    : 'Kirim Komplain (${_files.length})',
                               ),
                             ),
                           ),
                         ],
                       ),
                     ),
-                  if (status.isNotEmpty)
+                  if (hasComplaint)
                     Container(
                       width: double.infinity,
                       padding: const EdgeInsets.all(14),
@@ -1315,7 +1513,9 @@ class _CsOrderComplaintPageState extends State<CsOrderComplaintPage> {
 
 class _ComplaintVideo extends StatefulWidget {
   final String url;
-  const _ComplaintVideo({required this.url});
+  final bool local;
+  const _ComplaintVideo({required this.url, this.local = false});
+
   @override
   State<_ComplaintVideo> createState() => _ComplaintVideoState();
 }
@@ -1323,16 +1523,67 @@ class _ComplaintVideo extends StatefulWidget {
 class _ComplaintVideoState extends State<_ComplaintVideo> {
   late final VideoPlayerController _controller;
   late final Future<void> _initialize;
+  bool _seeking = false;
+  double _seekSeconds = 0;
+  double _speed = 1.0;
 
   @override
   void initState() {
     super.initState();
-    _controller = VideoPlayerController.networkUrl(Uri.parse(widget.url));
-    _initialize = _controller.initialize();
+    _controller = widget.local
+        ? VideoPlayerController.file(File(widget.url))
+        : VideoPlayerController.networkUrl(Uri.parse(widget.url));
+    _controller.addListener(_onVideoChanged);
+    _initialize = _controller.initialize().then((_) {
+      if (_controller.value.duration <= Duration.zero) {
+        throw StateError('Durasi video 0 detik. File mungkin tidak valid.');
+      }
+    }).catchError((Object error, StackTrace stackTrace) {
+      debugPrint('[KOMPLAIN VIDEO] gagal: ${error.runtimeType}');
+      debugPrintStack(stackTrace: stackTrace);
+      throw error;
+    });
+  }
+
+  void _onVideoChanged() {
+    if (mounted) setState(() {});
+  }
+
+  String _formatTime(Duration duration) {
+    final seconds = duration.inSeconds < 0 ? 0 : duration.inSeconds;
+    final minutes = (seconds ~/ 60).toString().padLeft(2, '0');
+    final remaining = (seconds % 60).toString().padLeft(2, '0');
+    if (seconds >= 3600) {
+      final hours = (seconds ~/ 3600).toString().padLeft(2, '0');
+      final mm = ((seconds % 3600) ~/ 60).toString().padLeft(2, '0');
+      return '$hours:$mm:$remaining';
+    }
+    return '$minutes:$remaining';
+  }
+
+  Future<void> _skip(int seconds) async {
+    final duration = _controller.value.duration;
+    final next = _controller.value.position + Duration(seconds: seconds);
+    final target = next < Duration.zero
+        ? Duration.zero
+        : (next > duration ? duration : next);
+    await _controller.seekTo(target);
+  }
+
+  Future<void> _togglePlayback() async {
+    if (_controller.value.isPlaying) {
+      await _controller.pause();
+    } else {
+      if (_controller.value.position >= _controller.value.duration) {
+        await _controller.seekTo(Duration.zero);
+      }
+      await _controller.play();
+    }
   }
 
   @override
   void dispose() {
+    _controller.removeListener(_onVideoChanged);
     _controller.dispose();
     super.dispose();
   }
@@ -1344,34 +1595,81 @@ class _ComplaintVideoState extends State<_ComplaintVideo> {
       if (snapshot.hasError) {
         return const Padding(
           padding: EdgeInsets.all(20),
-          child: Text('Video belum dapat diputar. Silakan coba lagi.'),
+          child: Text('Video tidak dapat diputar atau berdurasi 0 detik.'),
         );
       }
       if (snapshot.connectionState != ConnectionState.done) {
         return const Center(child: CircularProgressIndicator());
       }
+      final value = _controller.value;
+      final duration = value.duration;
+      final maxSeconds = duration.inMilliseconds / 1000.0;
+      final currentSeconds = value.position.inMilliseconds / 1000.0;
       return Column(
         mainAxisSize: MainAxisSize.min,
         children: [
           AspectRatio(
-            aspectRatio: _controller.value.aspectRatio,
+            aspectRatio: value.aspectRatio > 0 ? value.aspectRatio : 16 / 9,
             child: VideoPlayer(_controller),
           ),
-          IconButton(
-            icon: Icon(
-              _controller.value.isPlaying
-                  ? Icons.pause_circle
-                  : Icons.play_circle,
-            ),
-            iconSize: 42,
-            onPressed: () async {
-              if (_controller.value.isPlaying) {
-                await _controller.pause();
-              } else {
-                await _controller.play();
-              }
-              if (mounted) setState(() {});
+          const SizedBox(height: 8),
+          Slider(
+            min: 0,
+            max: maxSeconds > 0 ? maxSeconds : 1,
+            value: (_seeking ? _seekSeconds : currentSeconds)
+                .clamp(0.0, maxSeconds > 0 ? maxSeconds : 1).toDouble(),
+            onChangeStart: (v) => setState(() {
+              _seeking = true;
+              _seekSeconds = v;
+            }),
+            onChanged: (v) => setState(() => _seekSeconds = v),
+            onChangeEnd: (v) async {
+              await _controller.seekTo(Duration(milliseconds: (v * 1000).round()));
+              if (mounted) setState(() => _seeking = false);
             },
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(_formatTime(_seeking
+                    ? Duration(milliseconds: (_seekSeconds * 1000).round())
+                    : value.position)),
+                Text(_formatTime(duration)),
+              ],
+            ),
+          ),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              IconButton(
+                tooltip: 'Mundur 10 detik',
+                onPressed: () => _skip(-10),
+                icon: const Icon(Icons.replay_10),
+              ),
+              IconButton(
+                tooltip: value.isPlaying ? 'Jeda' : 'Putar',
+                onPressed: _togglePlayback,
+                icon: Icon(value.isPlaying
+                    ? Icons.pause_circle_filled
+                    : Icons.play_circle_fill),
+                iconSize: 44,
+              ),
+              IconButton(
+                tooltip: 'Maju 10 detik',
+                onPressed: () => _skip(10),
+                icon: const Icon(Icons.forward_10),
+              ),
+              TextButton(
+                onPressed: () async {
+                  final next = _speed == 1.0 ? 1.5 : _speed == 1.5 ? 2.0 : 1.0;
+                  await _controller.setPlaybackSpeed(next);
+                  if (mounted) setState(() => _speed = next);
+                },
+                child: Text('${_speed}x'),
+              ),
+            ],
           ),
         ],
       );

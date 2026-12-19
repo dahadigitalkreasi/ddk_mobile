@@ -7,12 +7,15 @@ import '../../../app/app_theme.dart';
 import '../../cs/pages/cs_shell.dart';
 import '../../leader_cs/pages/leader_shell.dart';
 import '../../packing/pages/packing_shell.dart';
+import '../../chat/services/chat_global_inbox.dart';
 
 // SERVICE LOGIN
 import '../services/auth_service.dart';
 
 // UPDATE APLIKASI
 import '../widgets/github_update_button.dart';
+import '../services/daily_session_service.dart';
+import '../../supervisor/pages/supervisor_shell.dart';
 
 class LoginPage extends StatefulWidget {
   const LoginPage({super.key});
@@ -28,8 +31,7 @@ class _LoginPageState extends State<LoginPage> {
 
   // SERVICE
   final AuthService authService = AuthService();
-  final FlutterSecureStorage secureStorage =
-      const FlutterSecureStorage();
+  final FlutterSecureStorage secureStorage = const FlutterSecureStorage();
 
   bool obscurePassword = true;
   bool isLoading = false;
@@ -45,10 +47,7 @@ class _LoginPageState extends State<LoginPage> {
     if (!mounted) return;
 
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(message),
-        behavior: SnackBarBehavior.floating,
-      ),
+      SnackBar(content: Text(message), behavior: SnackBarBehavior.floating),
     );
   }
 
@@ -59,22 +58,21 @@ class _LoginPageState extends State<LoginPage> {
         value?.toString() == '1';
   }
 
-  Widget? getDashboard(
-    String role,
-    bool leader,
-  ) {
-    switch (role.toLowerCase()) {
+  Widget? getDashboard(String role, bool leader) {
+    switch (role.trim().toLowerCase()) {
       case 'pegawai':
       case 'cs':
-        return leader
-            ? const LeaderShell()
-            : const CsShell();
+        return leader ? const LeaderShell() : const CsShell();
 
       case 'leader_cs':
         return const LeaderShell();
 
       case 'packing':
         return const PackingShell();
+
+      case 'supervisor':
+      case 'spv':
+        return const SupervisorShell();
 
       default:
         return null;
@@ -89,9 +87,7 @@ class _LoginPageState extends State<LoginPage> {
     final password = passwordController.text;
 
     if (username.isEmpty || password.isEmpty) {
-      showMessage(
-        'Username dan password wajib diisi.',
-      );
+      showMessage('Username dan password wajib diisi.');
       return;
     }
 
@@ -108,25 +104,18 @@ class _LoginPageState extends State<LoginPage> {
       if (!mounted) return;
 
       if (result['status'] != 'success') {
-        showMessage(
-          result['message']?.toString() ??
-              'Login gagal.',
-        );
+        showMessage(result['message']?.toString() ?? 'Login gagal.');
         return;
       }
 
       final token = result['token']?.toString();
 
       if (token == null || token.isEmpty) {
-        showMessage(
-          'Token tidak ditemukan pada response API.',
-        );
+        showMessage('Token tidak ditemukan pada response API.');
         return;
       }
 
-      final user = Map<String, dynamic>.from(
-        result['user'] as Map,
-      );
+      final user = Map<String, dynamic>.from(result['user'] as Map);
 
       final role = user['role']?.toString() ?? '';
       final leader = isLeader(user['leader']);
@@ -142,59 +131,50 @@ class _LoginPageState extends State<LoginPage> {
         return;
       }
 
-      // SIMPAN TOKEN DAN DATA USER
-      await secureStorage.write(
-        key: 'auth_token',
-        value: token,
-      );
+      // SIMPAN TANGGAL LOGIN WIB SEBELUM TOKEN DIAKTIFKAN
+      await DailySessionService.saveLoginDate();
 
-      await secureStorage.write(
-        key: 'user_id',
-        value: user['id'].toString(),
-      );
+      await secureStorage.write(key: 'auth_token', value: token);
+
+      await secureStorage.write(key: 'user_id', value: user['id'].toString());
 
       await secureStorage.write(
         key: 'username',
         value: user['name'].toString(),
       );
 
-      await secureStorage.write(
-        key: 'user_role',
-        value: role,
-      );
+      await secureStorage.write(key: 'user_role', value: role);
 
-      await secureStorage.write(
-        key: 'user_leader',
-        value: leader.toString(),
-      );
+      await secureStorage.write(key: 'user_leader', value: leader.toString());
 
       // Platform menentukan cakupan data (terutama modul Packing).
       // Hapus nilai lama bila API tidak memberikan platform yang valid.
       if (platform == 'meta' || platform == 'marketplace') {
-        await secureStorage.write(
-          key: 'user_platform',
-          value: platform,
-        );
+        await secureStorage.write(key: 'user_platform', value: platform);
       } else {
         await secureStorage.delete(key: 'user_platform');
       }
 
       if (!mounted) return;
 
-      // MASUK DASHBOARD SESUAI ROLE
+      // Aktifkan listener notifikasi inbox juga untuk login baru.
+      // Tanpa wrapper ini, LoginPage melewati AuthGate setelah berhasil login.
+      final userId = int.tryParse('${user['id']}');
+      final normalizedRole = role.trim().toLowerCase();
+      final enableChatInbox = normalizedRole == 'packing' ||
+          ((normalizedRole == 'cs' || normalizedRole == 'pegawai' ||
+              normalizedRole == 'leader_cs') && platform == 'meta');
+      final destination = enableChatInbox && userId != null && userId > 0
+          ? ChatGlobalInbox(userId: userId, child: dashboard)
+          : dashboard;
+      debugPrint('[Login] Global inbox ${enableChatInbox && userId != null && userId > 0 ? 'aktif' : 'tidak aktif'} '
+          'untuk role=$normalizedRole, platform=$platform, user_id=$userId');
       Navigator.pushReplacement(
         context,
-        MaterialPageRoute(
-          builder: (_) => dashboard,
-        ),
+        MaterialPageRoute(builder: (_) => destination),
       );
     } catch (error) {
-      showMessage(
-        error.toString().replaceFirst(
-          'Exception: ',
-          '',
-        ),
-      );
+      showMessage(error.toString().replaceFirst('Exception: ', ''));
     } finally {
       if (mounted) {
         setState(() {
@@ -211,14 +191,9 @@ class _LoginPageState extends State<LoginPage> {
       body: SafeArea(
         child: Center(
           child: SingleChildScrollView(
-            padding: const EdgeInsets.symmetric(
-              horizontal: 24,
-              vertical: 28,
-            ),
+            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 28),
             child: ConstrainedBox(
-              constraints: const BoxConstraints(
-                maxWidth: 420,
-              ),
+              constraints: const BoxConstraints(maxWidth: 420),
               child: Column(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
@@ -250,10 +225,7 @@ class _LoginPageState extends State<LoginPage> {
                   const Text(
                     'Masuk ke sistem operasional',
                     textAlign: TextAlign.center,
-                    style: TextStyle(
-                      color: Colors.black54,
-                      fontSize: 14,
-                    ),
+                    style: TextStyle(color: Colors.black54, fontSize: 14),
                   ),
 
                   const SizedBox(height: 32),
@@ -265,13 +237,10 @@ class _LoginPageState extends State<LoginPage> {
                     decoration: BoxDecoration(
                       color: Colors.white,
                       borderRadius: BorderRadius.circular(20),
-                      border: Border.all(
-                        color: const Color(0xFFE5EBF2),
-                      ),
+                      border: Border.all(color: const Color(0xFFE5EBF2)),
                     ),
                     child: Column(
-                      crossAxisAlignment:
-                          CrossAxisAlignment.stretch,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
                         const Text(
                           'Halaman Login',
@@ -286,10 +255,7 @@ class _LoginPageState extends State<LoginPage> {
 
                         const Text(
                           'Masukkan username dan password ',
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: Colors.black54,
-                          ),
+                          style: TextStyle(fontSize: 12, color: Colors.black54),
                         ),
 
                         const SizedBox(height: 22),
@@ -302,9 +268,7 @@ class _LoginPageState extends State<LoginPage> {
                           decoration: const InputDecoration(
                             labelText: 'Username',
                             hintText: 'Masukkan username',
-                            prefixIcon: Icon(
-                              Icons.person_outline,
-                            ),
+                            prefixIcon: Icon(Icons.person_outline),
                           ),
                         ),
 
@@ -319,9 +283,7 @@ class _LoginPageState extends State<LoginPage> {
                           onSubmitted: (_) => login(),
                           decoration: InputDecoration(
                             labelText: 'Password',
-                            prefixIcon: const Icon(
-                              Icons.lock_outline,
-                            ),
+                            prefixIcon: const Icon(Icons.lock_outline),
                             suffixIcon: IconButton(
                               tooltip: obscurePassword
                                   ? 'Tampilkan password'
@@ -333,8 +295,7 @@ class _LoginPageState extends State<LoginPage> {
                               ),
                               onPressed: () {
                                 setState(() {
-                                  obscurePassword =
-                                      !obscurePassword;
+                                  obscurePassword = !obscurePassword;
                                 });
                               },
                             ),
@@ -359,8 +320,7 @@ class _LoginPageState extends State<LoginPage> {
                                     ),
                                   )
                                 : const Row(
-                                    mainAxisAlignment:
-                                        MainAxisAlignment.center,
+                                    mainAxisAlignment: MainAxisAlignment.center,
                                     children: [
                                       Icon(Icons.login, size: 20),
                                       SizedBox(width: 10),
@@ -368,8 +328,7 @@ class _LoginPageState extends State<LoginPage> {
                                         'Masuk',
                                         style: TextStyle(
                                           fontSize: 16,
-                                          fontWeight:
-                                              FontWeight.w600,
+                                          fontWeight: FontWeight.w600,
                                         ),
                                       ),
                                     ],
@@ -377,8 +336,7 @@ class _LoginPageState extends State<LoginPage> {
                           ),
                         ),
 
-                        // TOMBOL UPDATE
-                        const SizedBox(height: 12),
+                        // CEK UPDATE OTOMATIS TANPA TOMBOL MANUAL
                         const GithubUpdateButton(),
                       ],
                     ),
@@ -389,10 +347,7 @@ class _LoginPageState extends State<LoginPage> {
                   const Text(
                     '© PT Daha Digital Kreasi',
                     textAlign: TextAlign.center,
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: Colors.black45,
-                    ),
+                    style: TextStyle(fontSize: 12, color: Colors.black45),
                   ),
 
                   const SizedBox(height: 5),
@@ -400,10 +355,7 @@ class _LoginPageState extends State<LoginPage> {
                   const Text(
                     'Sistem Operasional Internal',
                     textAlign: TextAlign.center,
-                    style: TextStyle(
-                      fontSize: 11,
-                      color: Colors.black38,
-                    ),
+                    style: TextStyle(fontSize: 11, color: Colors.black38),
                   ),
                 ],
               ),

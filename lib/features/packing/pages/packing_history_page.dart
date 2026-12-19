@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import '../../../app/app_theme.dart';
@@ -9,7 +11,9 @@ import '../../../core/network/api_client.dart';
 import '../../../core/events/packing_history_updates.dart';
 
 class PackingHistoryPage extends StatefulWidget {
-  const PackingHistoryPage({super.key});
+  const PackingHistoryPage({super.key, this.isActive = false});
+
+  final bool isActive;
 
   @override
   State<PackingHistoryPage> createState() => _PackingHistoryPageState();
@@ -19,7 +23,16 @@ class _PackingHistoryPageState extends State<PackingHistoryPage>
     with WidgetsBindingObserver {
   static const _storage = FlutterSecureStorage();
   final _searchController = TextEditingController();
+  final _listController = ScrollController();
+  static const int _pageSize = 50;
+  int _currentPage = 1;
   final List<Map<String, dynamic>> _orders = [];
+  // Cache filter lokal agar ribuan resi tidak disaring ulang setiap rebuild.
+  int _ordersRevision = 0;
+  int _cachedOrdersRevision = -1;
+  String? _cachedPlatform;
+  String? _cachedChannel;
+  List<Map<String, dynamic>>? _cachedFilteredOrders;
 
   Timer? _searchTimer;
   Timer? _refreshTimer;
@@ -29,9 +42,76 @@ class _PackingHistoryPageState extends State<PackingHistoryPage>
   bool _loading = true;
   int _requestSequence = 0;
   int _activeRequests = 0;
+  CancelToken? _historyCancelToken;
+  bool _appResumed = true;
+  bool _initialized = false;
+
+  // Polling otomatis lebih jarang agar tidak mengambil ribuan pesanan
+  // setiap 5 detik. Hindari mengubah daftar saat pengguna berinteraksi.
+  static const _autoRefreshInterval = Duration(seconds: 30);
+  static const _interactionQuietPeriod = Duration(seconds: 8);
+  DateTime? _lastUserInteraction;
+
+  void _markUserInteraction() => _lastUserInteraction = DateTime.now();
+
+  bool get _userRecentlyActive => _lastUserInteraction != null &&
+      DateTime.now().difference(_lastUserInteraction!) < _interactionQuietPeriod;
+
+  // Diagnostik hanya untuk build Profile; tidak mengubah alur aplikasi.
+  Timer? _scrollIdleTimer;
+  bool _scrollMeasuring = false;
+  int _scrollFrames = 0;
+  int _scrollOver16 = 0;
+  int _scrollOver32 = 0;
+  double _scrollMaxBuildMs = 0;
+  double _scrollMaxRasterMs = 0;
+  double _scrollMaxTotalMs = 0;
+
+  void _onScrollActivity() {
+    if (!mounted || !widget.isActive || !_appResumed) return;
+    _markUserInteraction();
+    if (!kProfileMode) return;
+    if (!_scrollMeasuring) {
+      _scrollMeasuring = true;
+      _scrollFrames = _scrollOver16 = _scrollOver32 = 0;
+      _scrollMaxBuildMs = _scrollMaxRasterMs = _scrollMaxTotalMs = 0;
+    }
+    _scrollIdleTimer?.cancel();
+    _scrollIdleTimer = Timer(const Duration(milliseconds: 500), _finishScrollMeasure);
+  }
+
+  void _onFrameTimings(List<FrameTiming> timings) {
+    if (!kProfileMode || !_scrollMeasuring || !widget.isActive || !_appResumed) return;
+    for (final frame in timings) {
+      final build = frame.buildDuration.inMicroseconds / 1000.0;
+      final raster = frame.rasterDuration.inMicroseconds / 1000.0;
+      final total = frame.totalSpan.inMicroseconds / 1000.0;
+      _scrollFrames++;
+      if (total > 16) _scrollOver16++;
+      if (total > 32) _scrollOver32++;
+      if (build > _scrollMaxBuildMs) _scrollMaxBuildMs = build;
+      if (raster > _scrollMaxRasterMs) _scrollMaxRasterMs = raster;
+      if (total > _scrollMaxTotalMs) _scrollMaxTotalMs = total;
+    }
+  }
+
+  void _finishScrollMeasure() {
+    _scrollIdleTimer?.cancel();
+    _scrollIdleTimer = null;
+    if (!_scrollMeasuring) return;
+    _scrollMeasuring = false;
+    if (!kProfileMode) return;
+    debugPrint('[HistoryPerf] scroll: frame=$_scrollFrames; '
+        '>16ms=$_scrollOver16; >32ms=$_scrollOver32; '
+        'maxBuild=${_scrollMaxBuildMs.toStringAsFixed(1)}ms; '
+        'maxRaster=${_scrollMaxRasterMs.toStringAsFixed(1)}ms; '
+        'maxTotal=${_scrollMaxTotalMs.toStringAsFixed(1)}ms; '
+        'page=$_currentPage');
+  }
+
 
   void _onPackingScanComplete() {
-    if (mounted && _token != null) {
+    if (mounted && widget.isActive && _appResumed && _token != null) {
       _loadHistory(silent: true);
     }
   }
@@ -80,14 +160,64 @@ class _PackingHistoryPageState extends State<PackingHistoryPage>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     packingHistoryUpdates.addListener(_onPackingScanComplete);
-    _initialize();
-    // Cadangan untuk scan dari HP/perangkat lain. Tidak perlu refresh manual.
-    _refreshTimer = Timer.periodic(const Duration(seconds: 5), (_) {
-      if (mounted && !_loading && _activeRequests == 0 && _token != null &&
-          WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
-        _loadHistory(silent: true, background: true);
+    _listController.addListener(_onScrollActivity);
+    if (kProfileMode) {
+      SchedulerBinding.instance.addTimingsCallback(_onFrameTimings);
+    }
+    if (widget.isActive) _activateHistory();
+  }
+
+  void _activateHistory() {
+    if (!_initialized) {
+      _initialized = true;
+      _initialize();
+    } else if (_token != null) {
+      // Permintaan lama sudah dibatalkan saat tab ditinggalkan.
+      _loadHistory(silent: _orders.isNotEmpty);
+    }
+    _configureRefreshTimer();
+  }
+
+  void _cancelHistoryRequest({String reason = 'tab/background'}) {
+    // Respons dari tab sebelumnya tidak boleh memperbarui halaman sekarang.
+    _requestSequence++;
+    final token = _historyCancelToken;
+    _historyCancelToken = null;
+    if (token != null && !token.isCancelled) {
+      token.cancel('Riwayat Packing tidak aktif');
+      if (kProfileMode) {
+        debugPrint('[HistoryPerf] request: dibatalkan ($reason)');
       }
+    }
+  }
+
+  // Riwayat polling hanya saat tab Riwayat terlihat dan aplikasi foreground.
+  void _configureRefreshTimer() {
+    _refreshTimer?.cancel();
+    _refreshTimer = null;
+    if (!mounted || !widget.isActive || !_appResumed) return;
+    _refreshTimer = Timer.periodic(_autoRefreshInterval, (_) {
+      if (!mounted || !widget.isActive || !_appResumed || _loading ||
+          _activeRequests != 0 || _token == null || _userRecentlyActive) {
+        return;
+      }
+      _loadHistory(silent: true, background: true);
     });
+  }
+
+  @override
+  void didUpdateWidget(covariant PackingHistoryPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.isActive != widget.isActive) {
+      if (widget.isActive && _appResumed) {
+        _activateHistory();
+      } else {
+        _refreshTimer?.cancel();
+        _refreshTimer = null;
+        _cancelHistoryRequest();
+        _finishScrollMeasure();
+      }
+    }
   }
 
   Future<void> _initialize() async {
@@ -100,9 +230,16 @@ class _PackingHistoryPageState extends State<PackingHistoryPage>
       if (!mounted) return;
       _token = token;
       _platform = platform?.toLowerCase();
-      await _loadHistory();
+      // Pembacaan secure storage boleh selesai setelah tab ditinggalkan.
+      if (widget.isActive && _appResumed) {
+        await _loadHistory();
+      }
     } catch (error) {
       if (!mounted) return;
+      if (!widget.isActive || !_appResumed) {
+        _initialized = false;
+        return;
+      }
       setState(() {
         _error = _apiError(error);
         _loading = false;
@@ -112,14 +249,28 @@ class _PackingHistoryPageState extends State<PackingHistoryPage>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed && _token != null && mounted) {
-      _loadHistory(silent: true);
+    _appResumed = state == AppLifecycleState.resumed;
+    if (_appResumed && widget.isActive) {
+      _activateHistory();
+    } else {
+      _refreshTimer?.cancel();
+      _refreshTimer = null;
+      _cancelHistoryRequest();
+      _finishScrollMeasure();
     }
   }
 
   Future<void> _loadHistory({bool silent = false, bool background = false}) async {
-    if (_token == null || (background && _activeRequests > 0)) return;
+    if (!mounted || !widget.isActive || !_appResumed || _token == null ||
+        (background && _activeRequests > 0)) {
+      return;
+    }
+    // Hanya request terbaru yang boleh mengubah state dan daftar.
+    _cancelHistoryRequest(reason: 'request terbaru');
     final requestId = ++_requestSequence;
+    final cancelToken = CancelToken();
+    _historyCancelToken = cancelToken;
+    final requestWatch = kProfileMode ? (Stopwatch()..start()) : null;
     _activeRequests++;
     if (!silent) {
       setState(() {
@@ -140,6 +291,7 @@ class _PackingHistoryPageState extends State<PackingHistoryPage>
           if (_selectedChannel == 'TIKTOK') 'marketplace': 'TikTok',
         },
         options: _authOptions,
+        cancelToken: cancelToken,
       );
       final payload = _map(response.data);
       if (payload['success'] != true) {
@@ -149,33 +301,62 @@ class _PackingHistoryPageState extends State<PackingHistoryPage>
       if (raw is! List) {
         throw Exception('Format data riwayat tidak sesuai respons API.');
       }
-      if (!mounted || requestId != _requestSequence) return;
+      if (!mounted || !widget.isActive || !_appResumed ||
+          cancelToken.isCancelled || requestId != _requestSequence) {
+        return;
+      }
+      // Jika pengguna mulai scroll/pindah halaman sewaktu request polling
+      // berlangsung, pertahankan daftar agar posisi dan kartu tidak berubah.
+      if (background && _userRecentlyActive) return;
+      if (kProfileMode) {
+        debugPrint('[HistoryPerf] API: ${requestWatch!.elapsedMilliseconds}ms; '
+            'rows=${raw.length}; background=$background; silent=$silent');
+      }
       setState(() {
         _orders
           ..clear()
           ..addAll(raw.map(_map));
+        _ordersRevision++;
+        // Page disesuaikan jika hasil refresh lebih sedikit.
+        final filteredCount = _filteredOrders.length;
+        final lastPage = filteredCount == 0
+            ? 1
+            : ((filteredCount - 1) ~/ _pageSize) + 1;
+        if (_currentPage > lastPage) _currentPage = lastPage;
         _error = null;
       });
     } catch (error) {
-      if (!mounted || requestId != _requestSequence) return;
+      if (error is DioException && CancelToken.isCancel(error)) return;
+      if (!mounted || !widget.isActive || !_appResumed ||
+          requestId != _requestSequence) {
+        return;
+      }
       // Hindari menghilangkan daftar yang sudah tampil karena gagal refresh
       // jaringan sesaat. Error tetap terlihat pada pencarian manual.
       if (!background) {
         setState(() {
-          if (!silent) _orders.clear();
+          if (!silent) {
+            _orders.clear();
+            _ordersRevision++;
+          }
           _error = _apiError(error);
         });
       }
     } finally {
       _activeRequests--;
-      if (mounted && requestId == _requestSequence && !silent) {
+      if (identical(_historyCancelToken, cancelToken)) {
+        _historyCancelToken = null;
+      }
+      if (mounted && widget.isActive && _appResumed &&
+          requestId == _requestSequence && !silent) {
         setState(() => _loading = false);
       }
     }
   }
 
   void _onSearchChanged(String _) {
-    setState(() {});
+    _markUserInteraction();
+    setState(() => _currentPage = 1);
     _searchTimer?.cancel();
     _searchTimer = Timer(const Duration(milliseconds: 450), _loadHistory);
   }
@@ -189,16 +370,22 @@ class _PackingHistoryPageState extends State<PackingHistoryPage>
       lastDate: DateTime(now.year + 5),
     );
     if (!mounted || chosen == null) return;
-    setState(() => _selectedDate = chosen);
+    _markUserInteraction();
+    setState(() {
+      _selectedDate = chosen;
+      _currentPage = 1;
+    });
     await _loadHistory();
   }
 
   void _resetFilters() {
+    _markUserInteraction();
     _searchTimer?.cancel();
     _searchController.clear();
     setState(() {
       _selectedChannel = 'SEMUA';
       _selectedDate = null;
+      _currentPage = 1;
     });
     _loadHistory();
   }
@@ -213,9 +400,15 @@ class _PackingHistoryPageState extends State<PackingHistoryPage>
   }
 
   List<Map<String, dynamic>> get _filteredOrders {
-    return _orders.where((order) {
-      // Pembatasan ini hanya untuk tampilan aplikasi. Hak akses sesungguhnya
-      // tetap perlu dijaga di backend Laravel.
+    if (_cachedFilteredOrders != null &&
+        _cachedOrdersRevision == _ordersRevision &&
+        _cachedPlatform == _platform &&
+        _cachedChannel == _selectedChannel) {
+      return _cachedFilteredOrders!;
+    }
+    // Hak akses tetap ditentukan backend; filter ini hanya untuk tampilan.
+    final filterWatch = kProfileMode ? (Stopwatch()..start()) : null;
+    final filtered = _orders.where((order) {
       if (_platform == 'marketplace' &&
           _text(order['platform']).toLowerCase() == 'meta') {
         return false;
@@ -223,6 +416,64 @@ class _PackingHistoryPageState extends State<PackingHistoryPage>
       if (_selectedChannel == 'SEMUA') return true;
       return _channel(order) == _selectedChannel;
     }).toList();
+    if (kProfileMode) {
+      debugPrint('[HistoryPerf] filter: ${filterWatch!.elapsedMicroseconds / 1000.0}ms; '
+          'input=${_orders.length}; output=${filtered.length}; '
+          'channel=$_selectedChannel');
+    }
+    _cachedFilteredOrders = filtered;
+    _cachedOrdersRevision = _ordersRevision;
+    _cachedPlatform = _platform;
+    _cachedChannel = _selectedChannel;
+    return filtered;
+  }
+
+  // Pagination lokal: hasil API tetap utuh, hanya 50 kartu yang ditampilkan.
+  void _changePage(int newPage, int pageCount) {
+    if (newPage < 1 || newPage > pageCount || newPage == _currentPage) return;
+    _markUserInteraction();
+    final switchWatch = kProfileMode ? (Stopwatch()..start()) : null;
+    setState(() => _currentPage = newPage);
+    if (kProfileMode) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        debugPrint('[HistoryPerf] page: $newPage/$pageCount; '
+            'firstFrame=${switchWatch!.elapsedMilliseconds}ms');
+      });
+    }
+    if (_listController.hasClients) {
+      // Pindah ke atas agar kontrol dan kartu halaman baru terlihat.
+      _listController.jumpTo(0);
+    }
+  }
+
+  Widget _pageControls(int total, int page, int pageCount) {
+    if (total == 0) return const SizedBox.shrink();
+    final start = (page - 1) * _pageSize + 1;
+    final end = page * _pageSize > total ? total : page * _pageSize;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 10),
+      child: Column(children: [
+        Text('Menampilkan $start–$end dari $total resi',
+            style: const TextStyle(fontSize: 12, color: Colors.black54)),
+        const SizedBox(height: 7),
+        Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+          OutlinedButton.icon(
+            onPressed: page > 1 ? () => _changePage(page - 1, pageCount) : null,
+            icon: const Icon(Icons.chevron_left, size: 18),
+            label: const Text('Sebelumnya', style: TextStyle(fontSize: 12)),
+          ),
+          Text('$page / $pageCount', style: const TextStyle(
+              fontSize: 12, fontWeight: FontWeight.bold, color: AppTheme.navy)),
+          OutlinedButton.icon(
+            onPressed: page < pageCount ? () => _changePage(page + 1, pageCount) : null,
+            icon: const Icon(Icons.chevron_right, size: 18),
+            label: const Text('Berikutnya', style: TextStyle(fontSize: 12)),
+            iconAlignment: IconAlignment.end,
+          ),
+        ]),
+      ]),
+    );
   }
 
   Color _channelColor(String channel) {
@@ -372,18 +623,32 @@ class _PackingHistoryPageState extends State<PackingHistoryPage>
 
   @override
   void dispose() {
-    _requestSequence++;
+    _cancelHistoryRequest();
     _searchTimer?.cancel();
     _refreshTimer?.cancel();
+    _finishScrollMeasure();
+    _listController.removeListener(_onScrollActivity);
+    if (kProfileMode) {
+      SchedulerBinding.instance.removeTimingsCallback(_onFrameTimings);
+    }
     WidgetsBinding.instance.removeObserver(this);
     packingHistoryUpdates.removeListener(_onPackingScanComplete);
     _searchController.dispose();
+    _listController.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final orders = _filteredOrders;
+    final pageCount = orders.isEmpty ? 1 : ((orders.length - 1) ~/ _pageSize) + 1;
+    final page = _currentPage > pageCount ? pageCount : _currentPage;
+    final startIndex = (page - 1) * _pageSize;
+    final visibleCount = _loading || _error != null
+        ? 0
+        : (orders.length - startIndex > _pageSize
+            ? _pageSize
+            : orders.length - startIndex);
     return SafeArea(
       child: Column(children: [
         Container(
@@ -403,10 +668,18 @@ class _PackingHistoryPageState extends State<PackingHistoryPage>
         ),
         Expanded(child: RefreshIndicator(
           onRefresh: _loadHistory,
-          child: ListView(
+          // Kartu riwayat dibuat secara lazy agar ribuan resi tidak dirender sekaligus.
+          // API dan filter tidak berubah; ini hanya optimasi rendering Flutter.
+          child: ListView.builder(
+            controller: _listController,
             physics: const AlwaysScrollableScrollPhysics(),
             padding: const EdgeInsets.all(15),
-            children: [
+            itemCount: visibleCount + 2,
+            itemBuilder: (context, index) {
+              if (index == 0) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
               Container(
                 padding: const EdgeInsets.all(15),
                 decoration: BoxDecoration(color: Colors.white,
@@ -441,7 +714,9 @@ class _PackingHistoryPageState extends State<PackingHistoryPage>
                     controller: _searchController,
                     onChanged: _onSearchChanged,
                     onSubmitted: (_) {
+                      _markUserInteraction();
                       _searchTimer?.cancel();
+                      setState(() => _currentPage = 1);
                       _loadHistory();
                     },
                     decoration: InputDecoration(
@@ -451,9 +726,11 @@ class _PackingHistoryPageState extends State<PackingHistoryPage>
                       suffixIcon: _searchController.text.isEmpty ? null : IconButton(
                         icon: const Icon(Icons.close),
                         onPressed: () {
+                          _markUserInteraction();
                           _searchController.clear();
+                          _searchTimer?.cancel();
+                          setState(() => _currentPage = 1);
                           _loadHistory();
-                          setState(() {});
                         },
                       ),
                     ),
@@ -475,7 +752,11 @@ class _PackingHistoryPageState extends State<PackingHistoryPage>
                         )).toList(),
                     onChanged: (value) {
                       if (value == null) return;
-                      setState(() => _selectedChannel = value);
+                      _markUserInteraction();
+                      setState(() {
+                        _selectedChannel = value;
+                        _currentPage = 1;
+                      });
                       _loadHistory();
                     },
                   ),
@@ -504,8 +785,10 @@ class _PackingHistoryPageState extends State<PackingHistoryPage>
                 Text('${orders.length} resi', style: const TextStyle(
                     fontSize: 12, color: Colors.black54)),
               ]),
-              const SizedBox(height: 12),
-              if (_loading) const Padding(
+               const SizedBox(height: 12),
+               if (!_loading && _error == null)
+                 _pageControls(orders.length, page, pageCount),
+               if (_loading) const Padding(
                 padding: EdgeInsets.symmetric(vertical: 35),
                 child: Center(child: CircularProgressIndicator()),
               ) else ...[
@@ -518,10 +801,18 @@ class _PackingHistoryPageState extends State<PackingHistoryPage>
                   const Padding(
                     padding: EdgeInsets.symmetric(vertical: 42),
                     child: Center(child: Text('Belum ada riwayat pengiriman.')),
-                  ) else
-                  for (final order in orders) _historyCard(order),
+                  ),
               ],
-              const SizedBox(height: 15),
+                  ],
+                );
+              }
+              if (index <= visibleCount) {
+                return _historyCard(orders[startIndex + index - 1]);
+              }
+               return Column(children: [
+               if (!_loading && _error == null)
+                 _pageControls(orders.length, page, pageCount),
+               const SizedBox(height: 15),
               const Text(
                 'Riwayat ditampilkan berdasarkan akun petugas Packing yang melakukan scan. '
                 'Filter tanggal menggunakan batas kirim sesuai API Laravel.',
@@ -529,7 +820,8 @@ class _PackingHistoryPageState extends State<PackingHistoryPage>
                 style: TextStyle(fontSize: 11, color: Colors.black45),
               ),
               const SizedBox(height: 20),
-            ],
+              ]);
+            },
           ),
         )),
       ]),

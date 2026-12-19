@@ -52,28 +52,87 @@ class _CsOrdersPageState extends State<CsOrdersPage>
   bool _hasLoaded = false;
   String? _error;
   String _selectedStatus = 'semua';
+  String _selectedDateFilter = 'semua';
+  DateTimeRange? _customDateRange;
   List<_CsOrder> _orders = [];
+  List<_CsOrder>? _filteredOrdersCache;
   int _page = 1;
   int _requestId = 0;
+  CancelToken? _ordersCancelToken;
 
-  int get _pageCount =>
-      _orders.isEmpty ? 1 : (_orders.length + _pageSize - 1) ~/ _pageSize;
+  void _cancelPendingLoad() {
+    _searchTimer?.cancel();
+    _requestId++;
+    _ordersCancelToken?.cancel();
+    _ordersCancelToken = null;
+    _refreshing = false;
+  }
+
+  // Tanggal disaring dari seluruh respons API, sebelum pagination Flutter.
+  // Jika API nanti mengembalikan data yang sudah dipaginasi, filter perlu dipindah ke backend.
+  List<_CsOrder> get _filteredOrders =>
+      _filteredOrdersCache ??= _computeFilteredOrders();
+
+  List<_CsOrder> _computeFilteredOrders() {
+    if (_selectedDateFilter == 'semua') return _orders;
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final DateTime start;
+    final DateTime end;
+    switch (_selectedDateFilter) {
+      case 'hari_ini':
+        start = today;
+        end = today;
+      case 'kemarin':
+        start = today.subtract(const Duration(days: 1));
+        end = start;
+      case '7_hari':
+        start = today.subtract(const Duration(days: 6));
+        end = today;
+      case 'bulan_ini':
+        start = DateTime(today.year, today.month, 1);
+        end = today;
+      case 'custom':
+        if (_customDateRange == null) return _orders;
+        start = DateUtils.dateOnly(_customDateRange!.start);
+        end = DateUtils.dateOnly(_customDateRange!.end);
+      default:
+        return _orders;
+    }
+    return _orders.where((order) {
+      final raw = DateTime.tryParse(order.date.trim().replaceFirst(' ', 'T'));
+      if (raw == null) return false;
+      final date = DateUtils.dateOnly(raw.isUtc ? raw.toLocal() : raw);
+      return !date.isBefore(start) && !date.isAfter(end);
+    }).toList();
+  }
+
+  int get _pageCount => _filteredOrders.isEmpty
+      ? 1
+      : (_filteredOrders.length + _pageSize - 1) ~/ _pageSize;
   int get _safePage => _page.clamp(1, _pageCount).toInt();
   int get _firstIndex => (_safePage - 1) * _pageSize;
   int get _visibleCount =>
-      (_orders.length - _firstIndex).clamp(0, _pageSize).toInt();
+      (_filteredOrders.length - _firstIndex).clamp(0, _pageSize).toInt();
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     CsOrderUpdates.version.addListener(_onOrderUpdated);
-    _loadOrders();
-    _startRefreshTimer();
+    // IndexedStack membuat halaman walaupun belum dipilih.
+    // Jangan meminta daftar pesanan sebelum halaman benar-benar dibuka.
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    _appResumed = lifecycle == null || lifecycle == AppLifecycleState.resumed;
+    if (widget.isActive && _appResumed) _loadOrders();
+    _syncRefreshTimer();
   }
 
-  void _startRefreshTimer() {
+  // Refresh terjadwal hanya ada ketika menu Pesanan dan aplikasi aktif.
+  void _syncRefreshTimer() {
     _refreshTimer?.cancel();
+    _refreshTimer = null;
+    if (!mounted || !widget.isActive || !_appResumed) return;
     _refreshTimer = Timer.periodic(const Duration(seconds: 30), (_) {
       if (mounted && widget.isActive && _appResumed && !_refreshing) {
         _loadOrders(silent: true);
@@ -84,30 +143,38 @@ class _CsOrdersPageState extends State<CsOrdersPage>
   @override
   void didUpdateWidget(covariant CsOrdersPage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!oldWidget.isActive && widget.isActive) {
-      _loadOrders(silent: true);
+    if (oldWidget.isActive == widget.isActive) return;
+    _syncRefreshTimer();
+    if (widget.isActive && _appResumed) {
+      if (!_refreshing) _loadOrders(silent: _hasLoaded);
+    } else {
+      // Hentikan pencarian/request klien ketika tab ditinggalkan.
+      _cancelPendingLoad();
     }
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    _appResumed = state == AppLifecycleState.resumed;
-    if (_appResumed && widget.isActive) {
-      _loadOrders(silent: true);
-    }
-  }
-
-  void _onOrderUpdated() {
-    if (mounted) {
+    final resumed = state == AppLifecycleState.resumed;
+    if (_appResumed == resumed) return;
+    _appResumed = resumed;
+    if (!resumed) _cancelPendingLoad();
+    _syncRefreshTimer();
+    if (resumed && widget.isActive && !_refreshing) {
       _loadOrders(silent: _hasLoaded);
     }
   }
 
+  void _onOrderUpdated() {
+    if (!mounted || !widget.isActive || !_appResumed) return;
+    // Saat layar tersembunyi, pembaruan akan diambil ketika dibuka kembali.
+    if (!_refreshing) _loadOrders(silent: _hasLoaded);
+  }
+
   @override
   void dispose() {
-    _searchTimer?.cancel();
+    _cancelPendingLoad();
     _refreshTimer?.cancel();
-    _requestId++;
     WidgetsBinding.instance.removeObserver(this);
     CsOrderUpdates.version.removeListener(_onOrderUpdated);
     _searchController.dispose();
@@ -124,7 +191,11 @@ class _CsOrdersPageState extends State<CsOrdersPage>
   }
 
   Future<void> _loadOrders({bool silent = false}) async {
+    if (!mounted || !widget.isActive || !_appResumed) return;
     final requestId = ++_requestId;
+    _ordersCancelToken?.cancel();
+    final cancelToken = CancelToken();
+    _ordersCancelToken = cancelToken;
     final search = _searchController.text.trim();
     final status = _selectedStatus;
     if (mounted) {
@@ -141,14 +212,17 @@ class _CsOrdersPageState extends State<CsOrdersPage>
 
     try {
       final token = await _token();
+      if (!mounted || requestId != _requestId || cancelToken.isCancelled) return;
       final response = await ApiClient.dio.get<dynamic>(
         '/pesanan',
+        cancelToken: cancelToken,
         queryParameters: {
           if (search.isNotEmpty) 'search': search,
           if (status != 'semua') 'status': status,
         },
         options: Options(headers: {'Authorization': 'Bearer $token'}),
       );
+      if (!mounted || requestId != _requestId || cancelToken.isCancelled) return;
       final body = response.data;
       if (body is! Map || body['success'] != true || body['data'] is! List) {
         throw const FormatException('Data pesanan belum dapat ditampilkan.');
@@ -171,18 +245,20 @@ class _CsOrdersPageState extends State<CsOrdersPage>
       if (!mounted || requestId != _requestId) return;
       setState(() {
         _orders = parsed;
+        _filteredOrdersCache = null;
         _hasLoaded = true;
         _error = null;
         _page = _safePage;
       });
     } catch (e) {
-      if (!mounted || requestId != _requestId) return;
+      if (!mounted || requestId != _requestId || cancelToken.isCancelled) return;
       // Kegagalan sementara tidak mengosongkan data yang sudah tampil.
       if (!silent || !_hasLoaded) {
         setState(() => _error = _errorMessage(e));
       }
     } finally {
       if (mounted && requestId == _requestId) {
+        _ordersCancelToken = null;
         setState(() {
           _loading = false;
           _refreshing = false;
@@ -195,7 +271,7 @@ class _CsOrdersPageState extends State<CsOrdersPage>
     _searchTimer?.cancel();
     setState(() => _page = 1);
     _searchTimer = Timer(const Duration(milliseconds: 450), () {
-      if (mounted) _loadOrders();
+      if (mounted && widget.isActive && _appResumed) _loadOrders();
     });
   }
 
@@ -208,6 +284,38 @@ class _CsOrdersPageState extends State<CsOrdersPage>
     });
     _loadOrders();
   }
+
+  Future<void> _changeDateFilter(String? value) async {
+    if (value == null) return;
+    if (value == 'custom') {
+      final now = DateTime.now();
+      final picked = await showDateRangePicker(
+        context: context,
+        firstDate: DateTime(2020),
+        lastDate: DateTime(now.year + 1, 12, 31),
+        initialDateRange: _customDateRange,
+        helpText: 'Pilih rentang tanggal pesanan',
+        saveText: 'Terapkan',
+      );
+      if (!mounted || picked == null) return;
+      setState(() {
+        _customDateRange = picked;
+        _selectedDateFilter = 'custom';
+        _filteredOrdersCache = null;
+        _page = 1;
+      });
+      return;
+    }
+    if (_selectedDateFilter == value) return;
+    setState(() {
+      _selectedDateFilter = value;
+      _filteredOrdersCache = null;
+      _page = 1;
+    });
+  }
+
+  String _shortDate(DateTime date) =>
+      '${date.day.toString().padLeft(2, '0')}/${date.month.toString().padLeft(2, '0')}/${date.year}';
 
   void _changePage(int next) {
     if (next < 1 || next > _pageCount || next == _safePage) return;
@@ -331,6 +439,36 @@ class _CsOrdersPageState extends State<CsOrdersPage>
             ),
           ),
           const SizedBox(height: 12),
+          DropdownButtonFormField<String>(
+            initialValue: _selectedDateFilter,
+            isExpanded: true,
+            decoration: const InputDecoration(
+              labelText: 'Tanggal pesanan',
+              prefixIcon: Icon(Icons.date_range_outlined),
+              isDense: true,
+              border: OutlineInputBorder(),
+            ),
+            items: const [
+              DropdownMenuItem(value: 'semua', child: Text('Semua tanggal')),
+              DropdownMenuItem(value: 'hari_ini', child: Text('Hari ini')),
+              DropdownMenuItem(value: 'kemarin', child: Text('Kemarin')),
+              DropdownMenuItem(value: '7_hari', child: Text('7 hari terakhir')),
+              DropdownMenuItem(value: 'bulan_ini', child: Text('Bulan ini')),
+              DropdownMenuItem(value: 'custom', child: Text('Rentang tanggal...')),
+            ],
+            onChanged: _changeDateFilter,
+          ),
+          if (_selectedDateFilter == 'custom' && _customDateRange != null) ...[
+            const SizedBox(height: 6),
+            TextButton.icon(
+              onPressed: () => _changeDateFilter('custom'),
+              icon: const Icon(Icons.edit_calendar_outlined, size: 18),
+              label: Text(
+                '${_shortDate(_customDateRange!.start)} – ${_shortDate(_customDateRange!.end)}',
+              ),
+            ),
+          ],
+          const SizedBox(height: 12),
           SizedBox(
             height: 38,
             child: ListView.separated(
@@ -368,9 +506,9 @@ class _CsOrdersPageState extends State<CsOrdersPage>
   }
 
   Widget _pagination() {
-    if (_orders.isEmpty || _pageCount <= 1) return const SizedBox.shrink();
+    if (_filteredOrders.isEmpty || _pageCount <= 1) return const SizedBox.shrink();
     final from = _firstIndex + 1;
-    final to = (_firstIndex + _visibleCount).clamp(0, _orders.length).toInt();
+    final to = (_firstIndex + _visibleCount).clamp(0, _filteredOrders.length).toInt();
     return Padding(
       padding: const EdgeInsets.fromLTRB(15, 8, 15, 24),
       child: Container(
@@ -383,7 +521,7 @@ class _CsOrdersPageState extends State<CsOrdersPage>
         child: Column(
           children: [
             Text(
-              'Menampilkan $from–$to dari ${_orders.length} pesanan',
+              'Menampilkan $from–$to dari ${_filteredOrders.length} pesanan',
               style: const TextStyle(fontSize: 12, color: Color(0xFF61758A)),
             ),
             const SizedBox(height: 10),
@@ -453,7 +591,7 @@ class _CsOrdersPageState extends State<CsOrdersPage>
                           Text(
                             _loading
                                 ? 'Memuat...'
-                                : '${_orders.length} pesanan',
+                                : '${_filteredOrders.length} pesanan',
                             style: const TextStyle(
                               fontSize: 12,
                               color: Color(0xFF61758A),
@@ -482,7 +620,7 @@ class _CsOrdersPageState extends State<CsOrdersPage>
                         ),
                       ),
                     )
-                  else if (_orders.isEmpty)
+                  else if (_filteredOrders.isEmpty)
                     const SliverToBoxAdapter(
                       child: Padding(
                         padding: EdgeInsets.symmetric(horizontal: 15),
@@ -490,14 +628,14 @@ class _CsOrdersPageState extends State<CsOrdersPage>
                           icon: Icons.search_off_outlined,
                           title: 'Pesanan tidak ditemukan',
                           description:
-                              'Coba ubah pencarian atau filter status.',
+                              'Coba ubah pencarian, status, atau filter tanggal.',
                         ),
                       ),
                     )
                   else ...[
                     SliverList(
                       delegate: SliverChildBuilderDelegate((context, index) {
-                        final order = _orders[_firstIndex + index];
+                        final order = _filteredOrders[_firstIndex + index];
                         return Padding(
                           padding: const EdgeInsets.fromLTRB(15, 0, 15, 9),
                           child: _OrderCard(

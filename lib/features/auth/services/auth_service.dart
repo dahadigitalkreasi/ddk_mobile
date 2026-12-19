@@ -1,6 +1,7 @@
+import 'package:flutter/foundation.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
-
+import 'daily_session_service.dart';
 import '../../../core/network/api_client.dart';
 
 class AuthService {
@@ -42,37 +43,44 @@ class AuthService {
   }
 
   Future<Map<String, dynamic>?> checkToken() async {
-    final token = await _storage.read(
-      key: 'auth_token',
-    );
-
+    final totalTimer = Stopwatch()..start();
+    final stepTimer = Stopwatch()..start();
+    // Hanya catat durasi dan status; jangan mencetak token atau identitas pengguna.
+    final token = await _storage.read(key: 'auth_token');
+    debugPrint('[AuthTiming] Baca token: ${stepTimer.elapsedMilliseconds} ms');
     if (token == null || token.isEmpty) {
+      debugPrint('[AuthTiming] Sesi kosong; total: ${totalTimer.elapsedMilliseconds} ms');
+      return null;
+    }
+
+    stepTimer.reset();
+    final expired = await DailySessionService.isExpired(hasToken: true);
+    debugPrint('[AuthTiming] Cek tanggal sesi: ${stepTimer.elapsedMilliseconds} ms');
+    if (expired) {
+      stepTimer.reset();
+      await clearSession();
+      debugPrint('[AuthTiming] Bersihkan sesi kedaluwarsa: ${stepTimer.elapsedMilliseconds} ms');
+      debugPrint('[AuthTiming] Total pemeriksaan: ${totalTimer.elapsedMilliseconds} ms');
       return null;
     }
 
     try {
+      stepTimer.reset();
       final response = await _dio.get(
         '/me',
-        options: Options(
-          headers: {
-            'Authorization': 'Bearer $token',
-          },
-        ),
+        options: Options(headers: {'Authorization': 'Bearer $token'}),
       );
-
-      final data = Map<String, dynamic>.from(
-        response.data as Map,
-      );
-
-      return data;
+      debugPrint('[AuthTiming] Request /me: ${stepTimer.elapsedMilliseconds} ms');
+      debugPrint('[AuthTiming] Total pemeriksaan: ${totalTimer.elapsedMilliseconds} ms');
+      return Map<String, dynamic>.from(response.data as Map);
     } on DioException catch (e) {
+      debugPrint('[AuthTiming] Request /me gagal setelah ${stepTimer.elapsedMilliseconds} ms; status=${e.response?.statusCode ?? 'network'}');
       if (e.response?.statusCode == 401) {
         await clearSession();
+        debugPrint('[AuthTiming] Sesi tidak valid; total: ${totalTimer.elapsedMilliseconds} ms');
         return null;
       }
-
-      // Jangan hapus sesi jika hanya internet
-      // atau server sedang bermasalah.
+      // Jangan hapus sesi jika hanya internet atau server bermasalah.
       throw Exception(_networkError(e));
     }
   }
@@ -118,6 +126,7 @@ class AuthService {
       'user_role',
       'user_leader',
       'user_platform',
+      'session_login_date_wib',
     ]) {
       await _storage.delete(key: key);
     }

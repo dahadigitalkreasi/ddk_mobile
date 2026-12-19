@@ -7,6 +7,7 @@ import 'package:share_plus/share_plus.dart';
 import '../../../app/app_theme.dart';
 import '../../../core/network/api_client.dart';
 import '../../chat/pages/chat_order_launcher.dart';
+import '../models/mengantar_shipping.dart';
 import 'cs_manage_order_page.dart';
 import 'cs_order_complaint_page.dart';
 
@@ -285,7 +286,11 @@ class _CsOrderDetailSheetState extends State<CsOrderDetailSheet> {
         borderRadius: BorderRadius.circular(16),
         border: Border.all(color: const Color(0xFFE5EBF2)),
       ),
-      child: Theme(
+      child: Material(
+        type: MaterialType.transparency,
+        borderRadius: BorderRadius.circular(16),
+        clipBehavior: Clip.antiAlias,
+        child: Theme(
         data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
         child: ExpansionTile(
           initiallyExpanded: initiallyExpanded,
@@ -302,6 +307,7 @@ class _CsOrderDetailSheetState extends State<CsOrderDetailSheet> {
           ),
           subtitle: Text(subtitle, style: const TextStyle(fontSize: 11)),
           children: [const Divider(height: 14), child],
+        ),
         ),
       ),
     );
@@ -399,29 +405,41 @@ class _CsOrderDetailSheetState extends State<CsOrderDetailSheet> {
     final alamat = _asMap(pembeli['address']);
     final pesanan = _asMap(data?['pesanan']);
     final produkList = _asListOfMaps(data?['informasiProduk']);
-    final pembayaranList = _asListOfMaps(data?['pembayaran']);
-    final pembayaran = pembayaranList.isEmpty
-        ? <String, dynamic>{}
-        : pembayaranList.first;
-    final alamatLengkap = [
-      _asText(alamat['alamatLengkap']),
-      ...[
-        'desa',
-        'kecamatan',
-        'kabupatenKota',
-        'provinsi',
-      ].map((key) => _asText(alamat[key])).where((v) => v.isNotEmpty),
-      if (_asText(alamat['kodePos']).isNotEmpty) _asText(alamat['kodePos']),
-    ].join(', ');
-    final namaPembeli = _asText(pembeli['namaPembeli'], fallback: order.buyer);
-    final phone = _asText(pembeli['phone']);
-    final noResi = _asText(pesanan['noResi'], fallback: order.resi);
-    final totalHarga = _asNumber(
-      pesanan['totalHarga'],
-      fallback: order.totalPrice,
+    // Detail Laravel mengembalikan hasOne (object/null).
+    // Tetap dukung bentuk array dari kontrak API lama.
+    final rawPembayaran = data?['pembayaran'];
+    final pembayaranList = _asListOfMaps(rawPembayaran);
+    final pembayaran = rawPembayaran is Map
+        ? _asMap(rawPembayaran)
+        : pembayaranList.isEmpty
+            ? <String, dynamic>{}
+            : pembayaranList.first;
+    // Detail menggunakan camelCase pada dokumentasi, sedangkan Store
+    // menggunakan nama wilayah Mengantar dan model menyimpan snake_case.
+    // Jangan mengisi wilayah yang hilang dengan hasil pencarian otomatis.
+    final kodePos = _firstText(alamat, const [
+      'kodePos', 'kodepos', 'kode_pos', 'ZIP_CODE',
+    ]);
+    final jalan = _firstText(alamat, const ['alamatLengkap', 'alamat_lengkap']);
+    final wilayah = [
+      _firstText(alamat, const ['desa', 'SUBDISTRICT_NAME']),
+      _firstText(alamat, const ['kecamatan', 'DISTRICT_NAME']),
+      _firstText(alamat, const ['kabupatenKota', 'kabupaten_kota', 'CITY_NAME']),
+      _firstText(alamat, const ['provinsi', 'PROVINCE_NAME']),
+    ].where((value) => value.isNotEmpty).join(', ');
+    final alamatLengkap = [jalan, wilayah, kodePos]
+        .where((value) => value.isNotEmpty).join(', ');
+    final namaPembeli = _firstText(
+      pembeli, const ['namaPembeli', 'nama_pembeli'], fallback: order.buyer,
     );
-    final catatan = _asText(pesanan['catatanPesanan']);
-    final buktiBayar = _asText(pembayaran['bukti_bayar']).trim();
+    final phone = _firstText(pembeli, const ['phone']);
+    final noResi = _firstText(pesanan, const ['noResi', 'no_resi'], fallback: order.resi);
+    final kurir = _firstText(pesanan, const ['kurir', 'ekspedisi', 'courier']);
+    final totalHarga =
+        _firstMoney(pesanan, const ['totalHarga', 'total_harga']) ??
+        order.totalPrice;
+    final catatan = _firstText(pesanan, const ['catatanPesanan', 'notes']);
+    final buktiBayar = _firstText(pembayaran, const ['bukti_bayar']);
     // Tanggal order memang sama dengan tanggal input menurut aturan DDK.
     final tanggalInput =
         pesanan['tanggalInput'] ??
@@ -455,6 +473,24 @@ class _CsOrderDetailSheetState extends State<CsOrderDetailSheet> {
         ? null
         : totalHarga - totalHpp - totalAdmin - ongkir - iklan;
     final method = _asText(pembayaran['jenis_transaksi']).toLowerCase().trim();
+    // Nominal POR adalah tagihan pelunasan, bukan konfirmasi uang diterima.
+    // Total mengikuti nominal pembayaran; ongkir tidak ditambahkan otomatis.
+    final paymentKeys = switch (method) {
+      'cod' => const ['cod'],
+      'non-cod' || 'non_cod' => const ['non_cod'],
+      'dp' => const ['dp', 'cod'],
+      'por' => const ['dp', 'por'],
+      _ => const <String>[],
+    };
+    final amounts = paymentKeys
+        .map((key) => _firstMoney(pembayaran, [key]))
+        .toList();
+    final nominalPembayaran = amounts.isEmpty ||
+            amounts.any((value) => value == null || value < 0)
+        ? null
+        : amounts.fold<num>(0, (sum, value) => sum + value!);
+    final nominalTidakSesuai = nominalPembayaran != null &&
+        (nominalPembayaran - totalHarga).abs() >= 1;
 
     return SafeArea(
       top: false,
@@ -735,6 +771,8 @@ class _CsOrderDetailSheetState extends State<CsOrderDetailSheet> {
                             alamatLengkap,
                             multiline: true,
                           ),
+                          _DetailRow('Kode Pos', kodePos),
+                          _DetailRow('Ekspedisi', _courierName(kurir)),
                         ],
                       ),
                     ),
@@ -855,9 +893,8 @@ class _CsOrderDetailSheetState extends State<CsOrderDetailSheet> {
                                         ],
                                       ),
                                       if (_asText(item['catatan']).isNotEmpty)
-                                        _DetailRow(
-                                          'Catatan',
-                                          _asText(item['catatan']),
+                                        _ProductNoteView(
+                                          note: _asText(item['catatan']),
                                         ),
                                       const SizedBox(height: 12),
                                       Row(
@@ -906,6 +943,7 @@ class _CsOrderDetailSheetState extends State<CsOrderDetailSheet> {
                       title: 'Pembayaran',
                       subtitle: 'Metode bayar, pendapatan, dan rincian biaya',
                       icon: Icons.account_balance_wallet_outlined,
+                      initiallyExpanded: true,
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
@@ -926,12 +964,14 @@ class _CsOrderDetailSheetState extends State<CsOrderDetailSheet> {
                               'Sisa COD',
                               _moneyText(pembayaran['cod']),
                             ),
-                          ] else if (method == 'por')
+                          ] else if (method == 'por') ...[
                             _DetailRow(
-                              'POR (bayar setelah jadi)',
-                              _moneyText(pembayaran['por']),
-                            )
-                          else
+                              'DP (uang muka)', _moneyText(pembayaran['dp']),
+                            ),
+                            _DetailRow(
+                              'Sisa transfer (POR)', _moneyText(pembayaran['por']),
+                            ),
+                          ] else
                             const Padding(
                               padding: EdgeInsets.only(top: 8),
                               child: Text(
@@ -946,12 +986,22 @@ class _CsOrderDetailSheetState extends State<CsOrderDetailSheet> {
                             const Padding(
                               padding: EdgeInsets.only(top: 6, bottom: 6),
                               child: Text(
-                                'Nominal POR bukan bukti pelunasan. '
-                                'Status pembayaran perlu dikonfirmasi terpisah.',
+                                'Nominal POR adalah tagihan pelunasan transfer. '
+                                'Bukti pembayaran dapat berupa bukti DP; status lunas belum dikonfirmasi.',
                                 style: TextStyle(
                                   fontSize: 11,
                                   color: Color(0xFF708095),
                                 ),
+                              ),
+                            ),
+                          if (nominalPembayaran != null)
+                            _DetailRow('Total komponen bayar', _rupiah(nominalPembayaran)),
+                          if (nominalTidakSesuai)
+                            const Padding(
+                              padding: EdgeInsets.only(top: 4, bottom: 4),
+                              child: Text(
+                                'Total komponen pembayaran berbeda dari total pesanan. Periksa data sebelum melakukan perubahan.',
+                                style: TextStyle(fontSize: 12, color: Color(0xFFB45309)),
                               ),
                             ),
                           const Divider(height: 24),
@@ -966,9 +1016,9 @@ class _CsOrderDetailSheetState extends State<CsOrderDetailSheet> {
                           const SizedBox(height: 5),
                           _DetailRow('Total Pesanan', _rupiah(totalHarga)),
                           _DetailRow('HPP', _moneyOrDash(totalHpp)),
-                          _DetailRow('Ongkir', _moneyOrDash(ongkir)),
+                          _DetailRow('Ongkir', ongkir == null ? 'Belum tercatat' : _rupiah(ongkir)),
                           _DetailRow('Biaya Admin', _moneyOrDash(totalAdmin)),
-                          _DetailRow('Biaya Iklan', _moneyOrDash(iklan)),
+                          _DetailRow('Biaya Iklan', iklan == null ? 'Belum tercatat' : _rupiah(iklan)),
                           const Divider(height: 18),
                           _DetailRow(
                             'Keuntungan',
@@ -1001,7 +1051,12 @@ class _CsOrderDetailSheetState extends State<CsOrderDetailSheet> {
                               storage: widget.storage,
                               title: 'Bukti Pembayaran',
                             ),
-                          ],
+                          ] else
+                            const Padding(
+                              padding: EdgeInsets.only(top: 10),
+                              child: Text('Bukti pembayaran belum tersedia.',
+                                  style: TextStyle(fontSize: 12, color: Colors.black54)),
+                            ),
                         ],
                       ),
                     ),
@@ -1383,6 +1438,149 @@ class _MessagePanel extends StatelessWidget {
   }
 }
 
+/// Menampilkan subset HTML catatan Quill sebagai teks Flutter, bukan WebView.
+/// Tag asing tidak dijalankan; tidak memuat gambar, link, atau script.
+class _ProductNoteView extends StatelessWidget {
+  const _ProductNoteView({required this.note});
+  final String note;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: 7),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text('Catatan', style: TextStyle(fontSize: 12, color: Colors.black54)),
+        const SizedBox(height: 5),
+        Text.rich(
+          TextSpan(children: _noteSpans(note)),
+          style: const TextStyle(fontSize: 12, height: 1.45),
+        ),
+      ],
+    ),
+  );
+}
+
+String _decodeNoteEntities(String value) {
+  const names = <String, String>{
+    'amp': '&', 'lt': '<', 'gt': '>', 'quot': '"', 'apos': "'",
+    'nbsp': '\u00a0', 'bull': '•', 'ndash': '–', 'mdash': '—',
+  };
+  return value.replaceAllMapped(
+    RegExp(r'&(#x[0-9a-f]+|#[0-9]+|[a-z]+);', caseSensitive: false),
+    (match) {
+      final key = match[1]!;
+      if (!key.startsWith('#')) return names[key.toLowerCase()] ?? match[0]!;
+      final hex = key.toLowerCase().startsWith('#x');
+      final code = int.tryParse(key.substring(hex ? 2 : 1), radix: hex ? 16 : 10);
+      if (code == null || code <= 0 || code > 0x10ffff ||
+          (code >= 0xd800 && code <= 0xdfff)) {
+        return match[0]!;
+      }
+      return String.fromCharCode(code);
+    },
+  );
+}
+
+List<TextSpan> _noteSpans(String source) {
+  if (!RegExp(r'</?(?:p|div|br|ul|ol|li|strong|b|em|i|u|s|span|mark|h[1-6])\b',
+      caseSensitive: false).hasMatch(source)) {
+    return [TextSpan(text: source)];
+  }
+  final safe = source.replaceAll(
+    RegExp(r'<(script|style)\b[^>]*>[\s\S]*?</\1\s*>', caseSensitive: false), '',
+  );
+  final spans = <TextSpan>[];
+  final tags = <String>[];
+  final styles = <TextStyle>[const TextStyle()];
+  final lists = <String>[];
+  final counters = <int>[];
+  var atLineStart = true;
+  void emit(String text) {
+    if (text.isEmpty) return;
+    spans.add(TextSpan(text: text, style: styles.last));
+    atLineStart = text.endsWith('\n');
+  }
+  void newline({bool force = false}) {
+    if (force || (!atLineStart && spans.isNotEmpty)) emit('\n');
+  }
+  for (final token in RegExp(r'<!--[\s\S]*?-->|<[^>]*>|[^<]+|<').allMatches(safe)) {
+    final value = token[0]!;
+    if (!value.startsWith('<') || value == '<') {
+      final text = _decodeNoteEntities(value);
+      // Abaikan whitespace pemisah markup, pertahankan isi teks paragraf.
+      if (text.trim().isEmpty && atLineStart && text.contains('\n')) continue;
+      emit(text);
+      continue;
+    }
+    final match = RegExp(r'^<\s*(/?)\s*([a-zA-Z0-9]+)').firstMatch(value);
+    if (match == null) continue;
+    final tag = match[2]!.toLowerCase();
+    final closing = match[1] == '/';
+    if (tag == 'br') { newline(force: true); continue; }
+    if (tag == 'ul' || tag == 'ol') {
+      newline();
+      if (closing) {
+        if (lists.isNotEmpty) { lists.removeLast(); counters.removeLast(); }
+      } else {
+        lists.add(tag); counters.add(0);
+      }
+      continue;
+    }
+    final block = tag == 'p' || tag == 'div' || tag == 'li' ||
+        RegExp(r'^h[1-6]$').hasMatch(tag);
+    if (block) newline();
+    if (closing) {
+      final index = tags.lastIndexOf(tag);
+      if (index >= 0) {
+        tags.removeRange(index, tags.length);
+        styles.removeRange(index + 1, styles.length);
+      }
+      continue;
+    }
+    if (tag == 'li') {
+      var prefix = '• ';
+      if (lists.isNotEmpty && lists.last == 'ol') {
+        counters[counters.length - 1]++;
+        prefix = '${counters.last}. ';
+      }
+      final indent = lists.length > 1 ? List.filled(lists.length - 1, '  ').join() : '';
+      emit('$indent$prefix');
+    }
+    if (!block && !const ['strong', 'b', 'em', 'i', 'u', 's', 'strike', 'span', 'mark'].contains(tag)) continue;
+    var style = styles.last;
+    final attrs = value.toLowerCase();
+    if (tag == 'b' || tag == 'strong' || RegExp(r'^h[1-6]$').hasMatch(tag) ||
+        RegExp(r'font-weight\s*:\s*(?:bold|[6-9]00)').hasMatch(attrs)) {
+      style = style.copyWith(fontWeight: FontWeight.bold);
+    }
+    if (tag == 'i' || tag == 'em' || RegExp(r'font-style\s*:\s*italic').hasMatch(attrs)) {
+      style = style.copyWith(fontStyle: FontStyle.italic);
+    }
+    final underline = tag == 'u' || RegExp(r'text-decoration[^;]*underline').hasMatch(attrs);
+    final strike = tag == 's' || tag == 'strike' || RegExp(r'text-decoration[^;]*line-through').hasMatch(attrs);
+    if (underline || strike) {
+      style = style.copyWith(decoration: TextDecoration.combine([
+        if (style.decoration != null) style.decoration!,
+        if (underline) TextDecoration.underline,
+        if (strike) TextDecoration.lineThrough,
+      ]));
+    }
+    final bg = RegExp(r'background(?:-color)?\s*:\s*#([0-9a-f]{6}|[0-9a-f]{3})\b').firstMatch(attrs);
+    if (bg != null) {
+      var hex = bg[1]!;
+      if (hex.length == 3) hex = hex.split('').map((c) => '$c$c').join();
+      style = style.copyWith(backgroundColor: Color(0xff000000 | int.parse(hex, radix: 16)));
+    } else if (tag == 'mark' || RegExp(r'background(?:-color)?\s*:\s*(?:yellow|rgb\(255,\s*245,\s*157\))').hasMatch(attrs)) {
+      style = style.copyWith(backgroundColor: const Color(0xfffff59d));
+    }
+    if (!value.endsWith('/>')) { tags.add(tag); styles.add(style); }
+  }
+  // Buang newline penutup paragraf, bukan isi catatan.
+  while (spans.isNotEmpty && spans.last.text == '\n') { spans.removeLast(); }
+  return spans;
+}
+
 class _DetailRow extends StatelessWidget {
   final String label;
   final String value;
@@ -1423,19 +1621,33 @@ num? _firstMoney(Map<String, dynamic> raw, List<String> keys) {
   for (final key in keys) {
     final value = raw[key];
     if (value == null || value.toString().trim().isEmpty) continue;
-    if (value is num) return value;
-    final parsed = num.tryParse(value.toString());
-    if (parsed != null) return parsed;
+    final parsed = value is num ? value : num.tryParse(value.toString());
+    if (parsed != null && parsed.isFinite) return parsed;
   }
   return null;
 }
 
 String _moneyOrDash(num? value) => value == null ? '—' : _rupiah(value);
 String _moneyText(Object? value) => _moneyOrDash(
-  value == null || value.toString().trim().isEmpty
-      ? null
-      : num.tryParse(value.toString()),
+  _firstMoney({'value': value}, const ['value']),
 );
+
+String _firstText(Map<String, dynamic> raw, List<String> keys, {String fallback = ''}) {
+  for (final key in keys) {
+    final value = raw[key];
+    if (value is! String && value is! num) continue;
+    final text = value.toString().trim();
+    if (text.isNotEmpty && text.toLowerCase() != 'null') return text;
+  }
+  return fallback;
+}
+
+String _courierName(String code) {
+  for (final entry in MengantarCourier.names.entries) {
+    if (entry.key.toLowerCase() == code.toLowerCase()) return entry.value;
+  }
+  return code;
+}
 
 String _paymentName(String method) {
   switch (method) {

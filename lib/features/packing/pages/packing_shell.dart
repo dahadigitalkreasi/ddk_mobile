@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
@@ -27,6 +28,8 @@ class PackingShell extends StatefulWidget {
 class _PackingShellState extends State<PackingShell>
     with WidgetsBindingObserver {
   static const _storage = FlutterSecureStorage();
+  static const _idleDuration = Duration(minutes: 1);
+  static const _confirmationDuration = Duration(seconds: 20);
 
   // ID halaman tetap: 0 Beranda, 1 Foto Meta, 2 Scan Kirim,
   // 3 Riwayat, 4 Chat, 5 Profil. Indeks bottom bar menyesuaikan platform.
@@ -43,8 +46,18 @@ class _PackingShellState extends State<PackingShell>
   Timer? _chatTimer;
   StreamSubscription<void>? _inboxChanges;
   Timer? _queueTimer;
+  Timer? _idleTimer;
+  Timer? _confirmationTimer;
+  bool _idleDialogOpen = false;
 
   bool get _isMeta => _platform == 'meta';
+
+  // Penanda pengujian khusus debug/profile, tidak mencatat token/data pesanan.
+  void _traceBackground(String message) {
+    if (kDebugMode || kProfileMode) {
+      debugPrint('[PackingLifecycle] $message');
+    }
+  }
 
   List<int> get _visibleTabs =>
       _isMeta ? const [0, 1, 2, 3, 4, 5] : const [0, 2, 3, 5];
@@ -54,11 +67,27 @@ class _PackingShellState extends State<PackingShell>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _initialize();
+    _resetIdleTimer();
     _inboxChanges = ChatInboxRefreshBus.changes.listen((_) {
       if (_isMeta) {
         _refreshChatUnread();
       }
     });
+    _configureForegroundRefreshTimers();
+  }
+
+  // Hindari menjadwalkan callback badge saat aplikasi berada di background.
+  // Interval dan endpoint tetap sama; update langsung saat aplikasi aktif lagi.
+  void _configureForegroundRefreshTimers() {
+    _chatTimer?.cancel();
+    _queueTimer?.cancel();
+    _chatTimer = null;
+    _queueTimer = null;
+    if (!_appActive || isLoggingOut) {
+      _traceBackground('Timer badge berhenti (background/logout)');
+      return;
+    }
+    _traceBackground('Timer badge aktif (foreground)');
     _chatTimer = Timer.periodic(
       const Duration(seconds: 15),
       (_) => _refreshChatUnread(),
@@ -66,6 +95,96 @@ class _PackingShellState extends State<PackingShell>
     _queueTimer = Timer.periodic(
       const Duration(seconds: 30),
       (_) => _refreshQueueBadges(),
+    );
+  }
+
+  // Scanner kamera dapat bekerja tanpa sentuhan; jangan putus sesi saat scan.
+  bool get _idleMonitoringEnabled => selectedIndex != 2;
+
+  void _resetIdleTimer() {
+    _idleTimer?.cancel();
+    if (!mounted ||
+        !_appActive ||
+        isLoggingOut ||
+        _idleDialogOpen ||
+        !_idleMonitoringEnabled) {
+      return;
+    }
+    _idleTimer = Timer(_idleDuration, _showIdleConfirmation);
+  }
+
+  Future<void> _showIdleConfirmation() async {
+    if (!mounted ||
+        !_appActive ||
+        isLoggingOut ||
+        _idleDialogOpen ||
+        !_idleMonitoringEnabled) {
+      return;
+    }
+    _idleTimer?.cancel();
+    _idleDialogOpen = true;
+
+    final keepSession = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) {
+        // Tanpa respons selama 20 detik, dialog ditutup dan pengguna logout.
+        _confirmationTimer?.cancel();
+        _confirmationTimer = Timer(_confirmationDuration, () {
+          if (dialogContext.mounted) Navigator.of(dialogContext).pop(false);
+        });
+        return AlertDialog(
+          title: const Text('Masih menggunakan aplikasi?'),
+          content: const Text(
+            'Tidak ada aktivitas selama 1 menit. '
+            'Pilih Tetap Masuk untuk melanjutkan, '
+            'atau aplikasi akan logout otomatis dalam 20 detik.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('Logout'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('Tetap Masuk'),
+            ),
+          ],
+        );
+      },
+    );
+    _confirmationTimer?.cancel();
+    _idleDialogOpen = false;
+    if (!mounted) return;
+    if (keepSession == true) {
+      _resetIdleTimer();
+    } else {
+      await _logoutAfterIdle();
+    }
+  }
+
+  Future<void> _logoutAfterIdle() async {
+    if (isLoggingOut || !mounted) return;
+    _idleTimer?.cancel();
+    setState(() => isLoggingOut = true);
+    _configureForegroundRefreshTimers();
+    final auth = AuthService();
+    try {
+      // Upayakan logout server, tetapi jangan biarkan koneksi buruk
+      // menghalangi logout lokal setelah masa konfirmasi habis.
+      await auth.logout().timeout(const Duration(seconds: 5));
+    } catch (error) {
+      debugPrint('Logout server saat idle gagal: $error');
+    }
+    try {
+      await auth.clearSession();
+    } catch (error) {
+      debugPrint('Penghapusan sesi lokal gagal: $error');
+    }
+    if (!mounted) return;
+    Navigator.of(context).pushAndRemoveUntil(
+      MaterialPageRoute<void>(builder: (_) => const LoginPage()),
+      (route) => false,
     );
   }
 
@@ -117,10 +236,22 @@ class _PackingShellState extends State<PackingShell>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    _appActive = state == AppLifecycleState.resumed;
+    final resumed = state == AppLifecycleState.resumed;
+    if (_appActive == resumed) return;
+    _appActive = resumed;
+    _traceBackground(resumed ? 'FOREGROUND' : 'BACKGROUND');
+    _configureForegroundRefreshTimers();
     if (_appActive) {
+      _resetIdleTimer();
       _refreshQueueBadges();
       if (_isMeta) _refreshChatUnread();
+    } else {
+      _idleTimer?.cancel();
+      // Jangan lakukan logout idle saat aplikasi hanya berada di background.
+      if (_idleDialogOpen) {
+        _confirmationTimer?.cancel();
+        Navigator.of(context, rootNavigator: true).pop(true);
+      }
     }
   }
 
@@ -134,6 +265,7 @@ class _PackingShellState extends State<PackingShell>
     }
 
     _checkingQueue = true;
+    _traceBackground('Request badge antrean mulai');
 
     try {
       final token = await _storage.read(key: 'auth_token');
@@ -147,6 +279,7 @@ class _PackingShellState extends State<PackingShell>
           '/packing/antrian/ready',
           options: options,
         );
+        if (!_appActive || isLoggingOut || !mounted) return;
         final body = _asMap(response.data);
         final raw = body['data'];
         if (body['success'] == true && raw is List) {
@@ -163,6 +296,8 @@ class _PackingShellState extends State<PackingShell>
         // Jika API siap kirim gagal, pertahankan angka terakhir.
       }
 
+      // Jangan memulai request kedua jika aplikasi sudah masuk background.
+      if (!_appActive || isLoggingOut || !mounted) return;
       if (_isMeta) {
         // Antrean Foto Meta: hitung hanya pesanan yang SUDAH memiliki resi,
         // sama dengan filter pada PackingPhotoPage.
@@ -171,6 +306,7 @@ class _PackingShellState extends State<PackingShell>
             '/packing/antrian',
             options: options,
           );
+          if (!_appActive || isLoggingOut || !mounted) return;
           final body = _asMap(response.data);
           final raw = body['data'];
           if (body['success'] == true && raw is List) {
@@ -188,6 +324,7 @@ class _PackingShellState extends State<PackingShell>
       }
     } finally {
       _checkingQueue = false;
+      _traceBackground('Request badge antrean selesai');
     }
   }
 
@@ -196,6 +333,7 @@ class _PackingShellState extends State<PackingShell>
       return;
     }
     _checkingChat = true;
+    _traceBackground('Request badge Chat mulai');
     try {
       final token = await _storage.read(key: 'auth_token');
       if (token == null || token.isEmpty) return;
@@ -204,6 +342,7 @@ class _PackingShellState extends State<PackingShell>
         queryParameters: const {'page': 1, 'per_page': 1},
         options: _authOptions(token),
       );
+      if (!_appActive || isLoggingOut || !mounted) return;
       final body = _asMap(response.data);
       if (!body.containsKey('jumlah_belum_dibaca_total')) return;
       final raw = body['jumlah_belum_dibaca_total'];
@@ -217,16 +356,34 @@ class _PackingShellState extends State<PackingShell>
       // Pertahankan badge terakhir yang valid.
     } finally {
       _checkingChat = false;
+      _traceBackground('Request badge Chat selesai');
     }
   }
 
   void changePage(int pageId) {
     if (!_visibleTabs.contains(pageId)) return;
+    // Tap ulang tab aktif tidak perlu rebuild semua child IndexedStack
+    // atau request badge tambahan. Reset idle tetap dilakukan.
+    if (selectedIndex == pageId) {
+      _resetIdleTimer();
+      return;
+    }
+    final previousPage = selectedIndex;
+    final watch = kProfileMode ? (Stopwatch()..start()) : null;
     final leavingChat = selectedIndex == 4;
     setState(() {
       selectedIndex = pageId;
       if (pageId == 4) chatRefreshKey++;
     });
+    if (watch != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        watch.stop();
+        debugPrint('[PackingNavPerf] tab: $previousPage -> $pageId; '
+            'postFrame=${watch.elapsedMilliseconds}ms');
+      });
+    }
+    _resetIdleTimer();
     if (pageId == 1 || pageId == 2 || leavingChat) {
       _refreshQueueBadges();
     }
@@ -235,16 +392,20 @@ class _PackingShellState extends State<PackingShell>
 
   Future<void> openCreateChat() async {
     if (!_isMeta) return;
+    _idleTimer?.cancel();
     await Navigator.of(context)
         .push(MaterialPageRoute<bool>(builder: (_) => const ChatCreatePage()));
     if (!mounted) return;
     setState(() => chatRefreshKey++);
+    _resetIdleTimer();
     _refreshChatUnread();
   }
 
   Future<void> logout() async {
     if (isLoggingOut) return;
+    _idleTimer?.cancel();
     setState(() => isLoggingOut = true);
+    _configureForegroundRefreshTimers();
     try {
       await AuthService().logout();
       if (!mounted) return;
@@ -262,7 +423,11 @@ class _PackingShellState extends State<PackingShell>
         ),
       );
     } finally {
-      if (mounted) setState(() => isLoggingOut = false);
+      if (mounted) {
+        setState(() => isLoggingOut = false);
+        _configureForegroundRefreshTimers();
+        _resetIdleTimer();
+      }
     }
   }
 
@@ -318,6 +483,8 @@ class _PackingShellState extends State<PackingShell>
     WidgetsBinding.instance.removeObserver(this);
     _chatTimer?.cancel();
     _queueTimer?.cancel();
+    _idleTimer?.cancel();
+    _confirmationTimer?.cancel();
     super.dispose();
   }
 
@@ -334,39 +501,45 @@ class _PackingShellState extends State<PackingShell>
         onOpenPhoto: () => changePage(1),
         onOpenScan: () => changePage(2),
       ),
-      if (_isMeta) const PackingPhotoPage(),
-      PackingScanPage(
-        isActive: selectedIndex == 2,
-      ),
-      const PackingHistoryPage(),
-      if (_isMeta) ChatListPage(key: ValueKey(chatRefreshKey)),
+      if (_isMeta) PackingPhotoPage(isActive: selectedIndex == 1),
+      PackingScanPage(isActive: selectedIndex == 2),
+      PackingHistoryPage(isActive: selectedIndex == 3),
+      if (_isMeta)
+        ChatListPage(
+          key: ValueKey(chatRefreshKey),
+          isActive: selectedIndex == 4,
+        ),
       ProfilePage(onLogout: logout),
     ];
     final navIndex = tabs.indexOf(selectedIndex);
 
-    return Scaffold(
-      backgroundColor: AppTheme.background,
-      body: IndexedStack(index: navIndex < 0 ? 0 : navIndex, children: pages),
-      floatingActionButton: _isMeta && selectedIndex == 4
-          ? FloatingActionButton.extended(
-              onPressed: openCreateChat,
-              icon: const Icon(Icons.add_comment_outlined),
-              label: const Text('Buat Chat'),
-            )
-          : null,
-      bottomNavigationBar: BottomNavigationBar(
-        currentIndex: navIndex < 0 ? 0 : navIndex,
-        onTap: (index) => changePage(tabs[index]),
-        type: BottomNavigationBarType.fixed,
-        backgroundColor: Colors.white,
-        selectedItemColor: AppTheme.primary,
-        unselectedItemColor: const Color(0xFF8393A4),
-        selectedFontSize: 11,
-        unselectedFontSize: 10,
-        selectedLabelStyle: const TextStyle(fontWeight: FontWeight.bold),
-        showSelectedLabels: true,
-        showUnselectedLabels: true,
-        items: tabs.map(_itemFor).toList(),
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: (_) => _resetIdleTimer(),
+      child: Scaffold(
+        backgroundColor: AppTheme.background,
+        body: IndexedStack(index: navIndex < 0 ? 0 : navIndex, children: pages),
+        floatingActionButton: _isMeta && selectedIndex == 4
+            ? FloatingActionButton.extended(
+                onPressed: openCreateChat,
+                icon: const Icon(Icons.add_comment_outlined),
+                label: const Text('Buat Chat'),
+              )
+            : null,
+        bottomNavigationBar: BottomNavigationBar(
+          currentIndex: navIndex < 0 ? 0 : navIndex,
+          onTap: (index) => changePage(tabs[index]),
+          type: BottomNavigationBarType.fixed,
+          backgroundColor: Colors.white,
+          selectedItemColor: AppTheme.primary,
+          unselectedItemColor: const Color(0xFF8393A4),
+          selectedFontSize: 11,
+          unselectedFontSize: 10,
+          selectedLabelStyle: const TextStyle(fontWeight: FontWeight.bold),
+          showSelectedLabels: true,
+          showUnselectedLabels: true,
+          items: tabs.map(_itemFor).toList(),
+        ),
       ),
     );
   }

@@ -5,21 +5,15 @@ import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import '../../../core/network/api_client.dart';
-import '../../../core/constants/api_config.dart';
-import 'chat_inbox_reverb_service.dart';
 import 'chat_inbox_refresh_bus.dart';
 import 'chat_detail_page.dart';
+import '../services/chat_sound_settings.dart';
 
-/// Halaman daftar klarifikasi Packing <-> CS.
-///
-/// Bisa dibuka dari navigasi CS maupun Packing:
-/// Navigator.push(context, MaterialPageRoute(
-///   builder: (_) => const ChatListPage(),
-/// ));
-///
-/// Membuat chat baru oleh Packing akan dihubungkan pada tahap berikutnya.
 class ChatListPage extends StatefulWidget {
-  const ChatListPage({super.key});
+  const ChatListPage({super.key, this.isActive = true});
+
+  /// Untuk tab di IndexedStack: false jika tab tidak ditampilkan.
+  final bool isActive;
 
   @override
   State<ChatListPage> createState() => _ChatListPageState();
@@ -32,29 +26,9 @@ class _ChatListPageState extends State<ChatListPage>
   final _searchController = TextEditingController();
   final List<Map<String, dynamic>> _chats = [];
 
-  static const _appKey = String.fromEnvironment('REVERB_APP_KEY');
-  static const _wsOverride = String.fromEnvironment('REVERB_WS_URL');
-  ChatInboxReverbService? _inboxReverb;
-  StreamSubscription<Map<String, dynamic>>? _inboxSubscription;
-  StreamSubscription<String>? _inboxStatusSubscription;
+  StreamSubscription<void>? _inboxRefreshSubscription;
   Timer? _inboxDebounce;
-  Timer? _inboxReconnect;
   Timer? _refreshTimer;
-
-  String get _apiRoot {
-    final base = ApiConfig.baseUrl.replaceAll(RegExp(r'/$'), '');
-    return base.endsWith('/api') ? base.substring(0, base.length - 4) : base;
-  }
-
-  String get _wsUrl {
-    if (_wsOverride.isNotEmpty) return _wsOverride;
-    final api = Uri.parse(_apiRoot);
-    return Uri(
-      scheme: api.scheme == 'https' ? 'wss' : 'ws',
-      host: api.host,
-      port: 8080,
-    ).toString().replaceAll(RegExp(r'/$'), '');
-  }
 
   String? _role;
   String? _token;
@@ -62,21 +36,66 @@ class _ChatListPageState extends State<ChatListPage>
   String _status = 'semua';
   bool _unreadOnly = false;
   int _totalUnread = 0;
+  int _totalMentionsUnread = 0;
   String _search = '';
   int _page = 1;
   bool _hasMore = false;
   bool _loading = true;
   bool _loadingMore = false;
   int _requestNumber = 0;
+  bool _appResumed = true;
+  bool _initialized = false;
+  bool _silentRefreshRunning = false;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _initialize();
+    _inboxRefreshSubscription = ChatInboxRefreshBus.changes.listen((_) {
+      _inboxDebounce?.cancel();
+      if (mounted && widget.isActive && _appResumed) {
+        _inboxDebounce = Timer(const Duration(milliseconds: 350), () {
+          if (mounted && widget.isActive && _appResumed) {
+            _loadChats(silent: true);
+          }
+        });
+      }
+    });
+    if (widget.isActive) _activate();
+  }
+
+  @override
+  void didUpdateWidget(covariant ChatListPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.isActive == widget.isActive) return;
+    if (widget.isActive) {
+      _activate();
+    } else {
+      _refreshTimer?.cancel();
+      _refreshTimer = null;
+      _inboxDebounce?.cancel();
+    }
+  }
+
+  void _activate() {
+    if (!_appResumed || !widget.isActive) return;
+    if (!_initialized) {
+      _initialized = true;
+      _initialize();
+    } else if (_token != null) {
+      _loadChats(silent: true);
+    }
+    _refreshTimer?.cancel();
     _refreshTimer = Timer.periodic(const Duration(seconds: 20), (_) {
-      // Jangan membebani jaringan saat aplikasi tidak sedang menampilkan halaman.
-      if (!mounted || _token == null || _loading || _loadingMore) return;
+      if (!mounted ||
+          !widget.isActive ||
+          !_appResumed ||
+          _token == null ||
+          _loading ||
+          _loadingMore ||
+          _silentRefreshRunning) {
+        return;
+      }
       if (!(ModalRoute.of(context)?.isCurrent ?? true)) return;
       _loadChats(silent: true);
     });
@@ -104,8 +123,13 @@ class _ChatListPageState extends State<ChatListPage>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed && _token != null && !_loading) {
-      _loadChats(silent: true);
+    _appResumed = state == AppLifecycleState.resumed;
+    if (!_appResumed) {
+      _refreshTimer?.cancel();
+      _refreshTimer = null;
+      _inboxDebounce?.cancel();
+    } else {
+      if (widget.isActive) _activate();
     }
   }
 
@@ -113,7 +137,6 @@ class _ChatListPageState extends State<ChatListPage>
     try {
       final token = await _storage.read(key: 'auth_token');
       final role = await _storage.read(key: 'user_role');
-      final userIdRaw = await _storage.read(key: 'user_id');
       if (token == null || token.isEmpty) {
         throw Exception('Sesi login tidak ditemukan. Silakan login kembali.');
       }
@@ -121,10 +144,6 @@ class _ChatListPageState extends State<ChatListPage>
       _token = token;
       _role = role?.trim().toLowerCase();
       await _loadChats();
-      final userId = int.tryParse(userIdRaw ?? '');
-      if (_appKey.isNotEmpty && userId != null && userId > 0 && mounted) {
-        await _connectInbox(userId, token);
-      }
     } catch (error) {
       if (!mounted) return;
       setState(() {
@@ -134,54 +153,17 @@ class _ChatListPageState extends State<ChatListPage>
     }
   }
 
-  Future<void> _connectInbox(int userId, String token) async {
-    await _inboxSubscription?.cancel();
-    await _inboxStatusSubscription?.cancel();
-    await _inboxReverb?.dispose();
-    final service = ChatInboxReverbService(
-      apiBaseUrl: _apiRoot,
-      wsBaseUrl: _wsUrl,
-      appKey: _appKey,
-      authToken: token,
-      userId: userId,
-    );
-    _inboxReverb = service;
-    _inboxSubscription = service.messages.listen((_) {
-      if (!mounted) return;
-      ChatInboxRefreshBus.notify();
-      _inboxDebounce?.cancel();
-      _inboxDebounce = Timer(const Duration(milliseconds: 350), () {
-        if (mounted) _loadChats(silent: true);
-      });
-    });
-    _inboxStatusSubscription = service.statuses.listen((status) {
-      if (!mounted) return;
-      if (status == 'terhubung') {
-        ChatInboxRefreshBus.notify();
-        _loadChats(silent: true);
-      }
-      if (status == 'terputus' ||
-          status.startsWith('error') ||
-          status.startsWith('gagal')) {
-        _inboxReconnect?.cancel();
-        _inboxReconnect = Timer(const Duration(seconds: 8), () {
-          if (mounted) _connectInbox(userId, token);
-        });
-      }
-    });
-    try {
-      await service.connect();
-    } catch (_) {
-      // Polling 20 detik tetap berjalan sebagai fallback.
-      _inboxReconnect?.cancel();
-      _inboxReconnect = Timer(const Duration(seconds: 8), () {
-        if (mounted) _connectInbox(userId, token);
-      });
-    }
-  }
-
   Future<void> _loadChats({bool loadMore = false, bool silent = false}) async {
     if (_token == null) return;
+    if (silent &&
+        (_silentRefreshRunning ||
+            _loading ||
+            _loadingMore ||
+            !widget.isActive ||
+            !_appResumed)) {
+      return;
+    }
+    if (silent) _silentRefreshRunning = true;
     if (loadMore) {
       if (_loadingMore || !_hasMore) return;
       setState(() => _loadingMore = true);
@@ -222,8 +204,13 @@ class _ChatListPageState extends State<ChatListPage>
           ? _asInt(responseBody['jumlah_belum_dibaca_total'])
           : _totalUnread;
 
+      final totalMentionsUnread =
+          responseBody.containsKey('jumlah_mention_belum_dibaca_total')
+              ? _asInt(responseBody['jumlah_mention_belum_dibaca_total'])
+              : _totalMentionsUnread;
       setState(() {
         _totalUnread = totalUnread;
+        _totalMentionsUnread = totalMentionsUnread;
         if (loadMore) {
           final existingIds = _chats.map((chat) => _asInt(chat['id'])).toSet();
           for (final chat in incoming) {
@@ -244,6 +231,7 @@ class _ChatListPageState extends State<ChatListPage>
       if (!mounted || requestNumber != _requestNumber) return;
       setState(() => _error = _errorText(error));
     } finally {
+      if (silent) _silentRefreshRunning = false;
       if (mounted && requestNumber == _requestNumber) {
         setState(() {
           _loading = false;
@@ -423,10 +411,7 @@ class _ChatListPageState extends State<ChatListPage>
     WidgetsBinding.instance.removeObserver(this);
     _refreshTimer?.cancel();
     _inboxDebounce?.cancel();
-    _inboxReconnect?.cancel();
-    _inboxSubscription?.cancel();
-    _inboxStatusSubscription?.cancel();
-    _inboxReverb?.dispose();
+    _inboxRefreshSubscription?.cancel();
     _searchController.dispose();
     super.dispose();
   }
@@ -437,6 +422,14 @@ class _ChatListPageState extends State<ChatListPage>
       appBar: AppBar(
         title: const Text('Chat Klarifikasi'),
         actions: [
+          ValueListenableBuilder<bool>(
+            valueListenable: ChatSoundSettings.enabled,
+            builder: (context, enabled, _) => IconButton(
+              tooltip: enabled ? 'Matikan suara chat' : 'Aktifkan suara chat',
+              icon: Icon(enabled ? Icons.volume_up_outlined : Icons.volume_off_outlined),
+              onPressed: () => ChatSoundSettings.setEnabled(!enabled),
+            ),
+          ),
           IconButton(
             tooltip: 'Muat ulang chat',
             onPressed: _loading ? null : () => _loadChats(),
@@ -473,7 +466,7 @@ class _ChatListPageState extends State<ChatListPage>
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      'Total pesan belum dibaca: $_totalUnread',
+                      'Belum dibaca: $_totalUnread  ·  Mention: $_totalMentionsUnread',
                       style: const TextStyle(fontWeight: FontWeight.w600),
                     ),
                   ),

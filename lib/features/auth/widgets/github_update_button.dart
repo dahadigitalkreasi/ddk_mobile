@@ -206,58 +206,27 @@ class _GithubUpdateButtonState extends State<GithubUpdateButton> {
 
   @override
   Widget build(BuildContext context) {
-    final busy = isChecking || isDownloading;
+    // Pemeriksaan update tetap otomatis, tetapi tidak ada tombol manual.
+    // Tampilkan progres hanya ketika benar-benar mengunduh APK.
+    if (!isDownloading) return const SizedBox.shrink();
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        OutlinedButton.icon(
-          onPressed: busy
-              ? null
-              : () => checkUpdate(),
-          icon: Icon(
-            isDownloading
-                ? Icons.downloading
-                : Icons.system_update_alt,
-          ),
-          label: Text(
-            isChecking
-                ? 'Memeriksa Update...'
-                : isDownloading
-                    ? 'Mengunduh Update...'
-                    : 'Cek Update Aplikasi',
-          ),
-          style: OutlinedButton.styleFrom(
-            minimumSize: const Size.fromHeight(48),
-          ),
+        const SizedBox(height: 12),
+        LinearProgressIndicator(
+          value: progress > 0 ? progress : null,
+          minHeight: 6,
+          borderRadius: BorderRadius.circular(10),
         ),
-
-        if (busy) ...[
-          const SizedBox(height: 12),
-
-          LinearProgressIndicator(
-            value: isDownloading && progress > 0
-                ? progress
-                : null,
-            minHeight: 6,
-            borderRadius: BorderRadius.circular(10),
-          ),
-
-          const SizedBox(height: 8),
-
-          Text(
-            isChecking
-                ? 'Menghubungi GitHub...'
-                : progress > 0
-                    ? 'Download ${(progress * 100).toStringAsFixed(0)}%'
-                    : 'Menyiapkan download...',
-            textAlign: TextAlign.center,
-            style: const TextStyle(
-              fontSize: 12,
-              color: Colors.black54,
-            ),
-          ),
-        ],
+        const SizedBox(height: 8),
+        Text(
+          progress > 0
+              ? 'Download ${(progress * 100).toStringAsFixed(0)}%'
+              : 'Menyiapkan download...',
+          textAlign: TextAlign.center,
+          style: const TextStyle(fontSize: 12, color: Colors.black54),
+        ),
       ],
     );
   }

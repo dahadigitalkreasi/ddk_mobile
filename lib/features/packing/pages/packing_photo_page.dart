@@ -15,7 +15,9 @@ import '../../chat/pages/chat_order_launcher.dart';
 /// GET /api/packing/detail/{no_pesanan}
 /// POST /api/packing/foto_meta (multipart: no_pesanan dan foto[id_per_produk])
 class PackingPhotoPage extends StatefulWidget {
-  const PackingPhotoPage({super.key});
+  const PackingPhotoPage({super.key, this.isActive = false});
+
+  final bool isActive;
 
   @override
   State<PackingPhotoPage> createState() => _PackingPhotoPageState();
@@ -24,6 +26,7 @@ class PackingPhotoPage extends StatefulWidget {
 class _PackingPhotoPageState extends State<PackingPhotoPage> {
   static const _storage = FlutterSecureStorage();
   final _searchController = TextEditingController();
+  final _searchFocus = FocusNode();
   final List<Map<String, dynamic>> _orders = [];
   Timer? _searchTimer;
   String? _token;
@@ -32,6 +35,7 @@ class _PackingPhotoPageState extends State<PackingPhotoPage> {
   String? _error;
   bool _loading = true;
   int _requestSequence = 0;
+  bool _initialized = false;
 
   static Map<String, dynamic> _map(Object? value) =>
       value is Map ? Map<String, dynamic>.from(value) : <String, dynamic>{};
@@ -95,7 +99,27 @@ class _PackingPhotoPageState extends State<PackingPhotoPage> {
   @override
   void initState() {
     super.initState();
-    _initialize();
+    if (widget.isActive) _activatePage();
+  }
+
+  @override
+  void didUpdateWidget(covariant PackingPhotoPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!oldWidget.isActive && widget.isActive) _activatePage();
+    if (oldWidget.isActive && !widget.isActive) {
+      _searchTimer?.cancel();
+      _searchFocus.unfocus();
+    }
+  }
+
+  // IndexedStack menjaga halaman tetap hidup; muat antrean hanya saat dibuka.
+  void _activatePage() {
+    if (!_initialized) {
+      _initialized = true;
+      _initialize();
+    } else if (_token != null && _platform != 'marketplace' && !_loading) {
+      _loadOrders();
+    }
   }
 
   Future<void> _initialize() async {
@@ -168,7 +192,28 @@ class _PackingPhotoPageState extends State<PackingPhotoPage> {
 
   void _onSearchChanged(String _) {
     _searchTimer?.cancel();
-    _searchTimer = Timer(const Duration(milliseconds: 450), _loadOrders);
+    if (!widget.isActive) return;
+    _searchTimer = Timer(const Duration(milliseconds: 450), () {
+      if (mounted && widget.isActive) _loadOrders();
+    });
+  }
+
+  void _dismissKeyboard() => _searchFocus.unfocus();
+
+  void _clearSearch() {
+    _searchTimer?.cancel();
+    _dismissKeyboard();
+    _searchController.clear();
+    setState(() {});
+    if (widget.isActive) _loadOrders();
+  }
+
+  void _resetFilters() {
+    _searchTimer?.cancel();
+    _dismissKeyboard();
+    _searchController.clear();
+    setState(() => _batasKirim = null);
+    if (widget.isActive) _loadOrders();
   }
 
   Future<void> _chooseDeadline() async {
@@ -242,6 +287,7 @@ class _PackingPhotoPageState extends State<PackingPhotoPage> {
     _searchTimer?.cancel();
     _requestSequence++;
     _searchController.dispose();
+    _searchFocus.dispose();
     super.dispose();
   }
 
@@ -279,20 +325,34 @@ class _PackingPhotoPageState extends State<PackingPhotoPage> {
             child: Column(children: [
               TextField(
                 controller: _searchController,
-                onChanged: _onSearchChanged,
+                focusNode: _searchFocus,
+                onTapOutside: (_) => _dismissKeyboard(),
+                onChanged: (value) {
+                  setState(() {}); // Tampilkan/sembunyikan tombol hapus.
+                  _onSearchChanged(value);
+                },
                 textInputAction: TextInputAction.search,
                 onSubmitted: (_) {
                   _searchTimer?.cancel();
+                  _dismissKeyboard();
                   _loadOrders();
                 },
                 decoration: InputDecoration(
                   labelText: 'Cari nomor pesanan, resi, atau pembeli',
                   prefixIcon: const Icon(Icons.search),
-                  suffixIcon: IconButton(
-                    tooltip: 'Cari',
-                    icon: const Icon(Icons.arrow_forward),
-                    onPressed: _loadOrders,
-                  ),
+                  suffixIcon: Row(mainAxisSize: MainAxisSize.min, children: [
+                    if (_searchController.text.isNotEmpty)
+                      IconButton(
+                        tooltip: 'Hapus pencarian',
+                        icon: const Icon(Icons.close),
+                        onPressed: _clearSearch,
+                      ),
+                    IconButton(
+                      tooltip: 'Tutup keyboard',
+                      icon: const Icon(Icons.keyboard_hide_outlined),
+                      onPressed: _dismissKeyboard,
+                    ),
+                  ]),
                   border: const OutlineInputBorder(),
                 ),
               ),
@@ -314,10 +374,22 @@ class _PackingPhotoPageState extends State<PackingPhotoPage> {
                 ),
                 IconButton(
                   tooltip: 'Muat ulang',
-                  onPressed: _loading ? null : _loadOrders,
+                  onPressed: _loading ? null : () {
+                    _dismissKeyboard();
+                    _loadOrders();
+                  },
                   icon: const Icon(Icons.refresh),
                 ),
               ]),
+              if (_searchController.text.isNotEmpty || _batasKirim != null)
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: TextButton.icon(
+                    onPressed: _resetFilters,
+                    icon: const Icon(Icons.restart_alt, size: 18),
+                    label: const Text('Reset pencarian & filter'),
+                  ),
+                ),
             ]),
           ),
           Padding(
@@ -334,24 +406,30 @@ class _PackingPhotoPageState extends State<PackingPhotoPage> {
             onRefresh: _loadOrders,
             child: _loading
                 ? const Center(child: CircularProgressIndicator())
-                : ListView(
+                : ListView.builder(
                     physics: const AlwaysScrollableScrollPhysics(),
                     padding: const EdgeInsets.all(15),
-                    children: [
-                      if (_error != null) ...[
-                        Text(_error!, style: const TextStyle(color: Colors.red)),
-                        const SizedBox(height: 12),
-                        OutlinedButton(onPressed: _loadOrders,
-                            child: const Text('Coba Lagi')),
-                        const SizedBox(height: 12),
-                      ],
-                      if (_orders.isEmpty && _error == null)
-                        const Padding(
+                    itemCount: _error != null || _orders.isEmpty
+                        ? 1 : _orders.length,
+                    itemBuilder: (context, index) {
+                      if (_error != null) {
+                        return Column(children: [
+                          Text(_error!,
+                              style: const TextStyle(color: Colors.red)),
+                          const SizedBox(height: 12),
+                          OutlinedButton(onPressed: _loadOrders,
+                              child: const Text('Coba Lagi')),
+                        ]);
+                      }
+                      if (_orders.isEmpty) {
+                        return const Padding(
                           padding: EdgeInsets.symmetric(vertical: 60),
-                          child: Center(child: Text('Tidak ada pesanan yang menunggu foto.')),
-                        ),
-                      for (final order in _orders) _orderCard(order),
-                    ],
+                          child: Center(child: Text(
+                              'Tidak ada pesanan yang menunggu foto.')),
+                        );
+                      }
+                      return _orderCard(_orders[index]);
+                    },
                   ),
           )),
         ],

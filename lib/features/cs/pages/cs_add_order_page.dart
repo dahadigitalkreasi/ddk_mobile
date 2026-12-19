@@ -1,14 +1,23 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:flutter_quill/flutter_quill.dart';
+import 'package:path_provider/path_provider.dart';
 
 import '../../../app/app_theme.dart';
 import '../../../core/network/api_client.dart';
 import '../../orders/services/cs_order_updates.dart';
+import '../widgets/cs_product_note_editor.dart';
+import '../widgets/mengantar_address_picker.dart';
+import '../models/mengantar_shipping.dart';
+import '../services/mengantar_service.dart';
 
 class CsAddOrderPage extends StatefulWidget {
   final VoidCallback onCancel;
@@ -34,12 +43,13 @@ class _ProductInput {
   String? productsError;
 
   final qty = TextEditingController(text: '1');
-  final note = TextEditingController();
+  QuillController noteEditor;
+  _ProductInput({QuillController? editor}) : noteEditor = editor ?? QuillController.basic();
   final List<XFile> photos = [];
 
   void dispose() {
     qty.dispose();
-    note.dispose();
+    noteEditor.dispose();
   }
 }
 
@@ -62,13 +72,7 @@ class _ProductOption {
   const _ProductOption(this.name, this.variants);
 }
 
-class _RegionOption {
-  final String id;
-  final String name;
-  const _RegionOption(this.id, this.name);
-}
-
-class _CsAddOrderPageState extends State<CsAddOrderPage> {
+class _CsAddOrderPageState extends State<CsAddOrderPage> with WidgetsBindingObserver {
   static const _storage = FlutterSecureStorage();
   String? _orderNumber;
   String? _responsibleName;
@@ -138,6 +142,7 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
       item.loadingProducts = categoryId != null &&
           (forceReload || !_productsByCategory.containsKey(categoryId));
     });
+    _scheduleDraft();
     if (categoryId == null ||
         (!forceReload && _productsByCategory.containsKey(categoryId))) {
       return;
@@ -187,191 +192,210 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
       });
     }
   }
-  // Wilayah menggunakan ID lengkap dari API, bukan teks nama daerah.
-  List<_RegionOption> _provinces = [];
-  List<_RegionOption> _cities = [];
-  List<_RegionOption> _districts = [];
-  List<_RegionOption> _villages = [];
-  String? _provinceId;
-  String? _cityId;
-  String? _districtId;
-  String? _villageId;
-  String? _postalCode;
-  bool _loadingProvinces = false;
-  bool _loadingCities = false;
-  bool _loadingDistricts = false;
-  bool _loadingVillages = false;
-  String? _provinceError;
-  String? _cityError;
-  String? _districtError;
-  String? _villageError;
-  // Cegah respons request lama menimpa pilihan wilayah terbaru.
-  int _cityRequest = 0;
-  int _districtRequest = 0;
-  int _villageRequest = 0;
-  int _addressRequest = 0;
-
-  Future<List<_RegionOption>> _fetchRegions(String endpoint) async {
-    final token = await _bearerToken();
-    final response = await ApiClient.dio.get<dynamic>(
-      endpoint,
-      options: Options(headers: {'Authorization': 'Bearer $token'}),
-    );
-    final body = response.data;
-    if (body is! Map || body['success'] != true || body['data'] is! List) {
-      throw const FormatException('Format respons wilayah tidak sesuai API.');
+  MengantarAddress? _destination;
+  MengantarCourier? _courier;
+  List<MengantarCourier> _rates = [];
+  final _weight = TextEditingController(text: '1');
+  CancelToken? _rateCancel;
+  int _rateGeneration = 0;
+  bool _loadingRates = false;
+  bool _ratesChecked = false;
+  String? _rateError;
+  final Set<String> _collapsedSections = {};
+  double? get _weightKg => double.tryParse(_weight.text.replaceAll(',', '.'));
+  bool get _needsCod => payment == 'COD' || payment == 'DP';
+  bool get _validCourier => _destination != null && _destination!.valid && _courier != null &&
+      _courier!.supports(_destination!, cod: _needsCod);
+  int get shipping => _validCourier ? _courier!.special! : 0;
+  void _clearRates() {
+    ++_rateGeneration;
+    _rateCancel?.cancel();
+    _rates = [];
+    _courier = null;
+    _loadingRates = false;
+    _ratesChecked = false;
+    _rateError = null;
+  }
+  Future<void> _pickDestination() async {
+    FocusManager.instance.primaryFocus?.unfocus();
+    final selected = await showModalBottomSheet<MengantarAddress>(
+      context: context, isScrollControlled: true, showDragHandle: true,
+      builder: (_) => MengantarAddressPicker(token: _bearerToken));
+    if (!mounted || selected == null) return;
+    setState(() { _destination = selected; _clearRates(); });
+    _scheduleDraft();
+  }
+  Future<void> _checkRates() async {
+    final destination = _destination;
+    final kg = _weightKg;
+    if (destination == null || !destination.valid || kg == null || !kg.isFinite || kg < .01) {
+      showMessage('Pilih wilayah dan isi berat minimal 0,01 kg.'); return;
     }
-    final regions = <_RegionOption>[];
-    for (final entry in body['data'] as List) {
-      if (entry is! Map) continue;
-      final id = entry['id']?.toString().trim() ?? '';
-      final name = entry['name']?.toString().trim() ?? '';
-      if (id.isNotEmpty && name.isNotEmpty) {
-        regions.add(_RegionOption(id, name));
-      }
-    }
-    return regions;
-  }
-
-  String _regionError(Object error) {
-    if (error is DioException) {
-      if (error.response?.statusCode == 404) {
-        return 'Data wilayah tidak ditemukan (404). Periksa layanan wilayah Laravel.';
-      }
-      if (error.response?.statusCode == 401) {
-        return 'Sesi login tidak valid. Silakan login ulang.';
-      }
-      if (error.response?.statusCode == 503) {
-        return 'Layanan wilayah sedang tidak tersedia (503).';
-      }
-      return 'Gagal memuat wilayah (${error.response?.statusCode ?? 'koneksi'}).';
-    }
-    return 'Gagal memuat wilayah. Coba lagi.';
-  }
-
-  Future<void> _loadProvinces() async {
-    if (!mounted) return;
-    setState(() { _loadingProvinces = true; _provinceError = null; });
-    try {
-      final data = await _fetchRegions('/wilayah/provinsi');
-      if (!mounted) return;
-      setState(() { _provinces = data; _loadingProvinces = false; });
-    } catch (error) {
-      if (!mounted) return;
-      setState(() { _provinceError = _regionError(error); _loadingProvinces = false; });
-    }
-  }
-
-  void _selectProvince(String? id) {
-    ++_cityRequest;
-    ++_districtRequest;
-    ++_villageRequest;
-    ++_addressRequest;
-    setState(() {
-      _provinceId = id; _cityId = null; _districtId = null; _villageId = null;
-      _cities = []; _districts = []; _villages = []; _postalCode = null;
-      province.text = id ?? ''; city.clear(); district.clear(); village.clear();
-      _cityError = null; _districtError = null; _villageError = null;
-      _loadingCities = false; _loadingDistricts = false; _loadingVillages = false;
-    });
-    if (id != null) _loadCities(id);
-  }
-
-  Future<void> _loadCities(String provinceId) async {
-    final request = ++_cityRequest;
-    setState(() { _loadingCities = true; _cityError = null; });
-    try {
-      final data = await _fetchRegions('/wilayah/kabupaten/$provinceId');
-      if (!mounted || request != _cityRequest || _provinceId != provinceId) return;
-      setState(() { _cities = data; _loadingCities = false; });
-    } catch (error) {
-      if (!mounted || request != _cityRequest || _provinceId != provinceId) return;
-      setState(() { _cityError = _regionError(error); _loadingCities = false; });
-    }
-  }
-
-  void _selectCity(String? id) {
-    ++_districtRequest;
-    ++_villageRequest;
-    ++_addressRequest;
-    setState(() {
-      _cityId = id; _districtId = null; _villageId = null;
-      _districts = []; _villages = []; _postalCode = null;
-      city.text = id ?? ''; district.clear(); village.clear();
-      _districtError = null; _villageError = null;
-      _loadingDistricts = false; _loadingVillages = false;
-    });
-    if (id != null) _loadDistricts(id);
-  }
-
-  Future<void> _loadDistricts(String cityId) async {
-    final request = ++_districtRequest;
-    setState(() { _loadingDistricts = true; _districtError = null; });
-    try {
-      final data = await _fetchRegions('/wilayah/kecamatan/$cityId');
-      if (!mounted || request != _districtRequest || _cityId != cityId) return;
-      setState(() { _districts = data; _loadingDistricts = false; });
-    } catch (error) {
-      if (!mounted || request != _districtRequest || _cityId != cityId) return;
-      setState(() { _districtError = _regionError(error); _loadingDistricts = false; });
-    }
-  }
-
-  void _selectDistrict(String? id) {
-    ++_villageRequest;
-    ++_addressRequest;
-    setState(() {
-      _districtId = id; _villageId = null;
-      _villages = []; _postalCode = null;
-      district.text = id ?? ''; village.clear();
-      _villageError = null; _loadingVillages = false;
-    });
-    if (id != null) _loadVillages(id);
-  }
-
-  Future<void> _loadVillages(String districtId) async {
-    final request = ++_villageRequest;
-    setState(() { _loadingVillages = true; _villageError = null; });
-    try {
-      final data = await _fetchRegions('/wilayah/desa/$districtId');
-      if (!mounted || request != _villageRequest || _districtId != districtId) return;
-      setState(() { _villages = data; _loadingVillages = false; });
-    } catch (error) {
-      if (!mounted || request != _villageRequest || _districtId != districtId) return;
-      setState(() { _villageError = _regionError(error); _loadingVillages = false; });
-    }
-  }
-
-  void _selectVillage(String? id) {
-    ++_addressRequest;
-    setState(() { _villageId = id; village.text = id ?? ''; _postalCode = null; });
-    if (id != null) _loadAddressInfo(id);
-  }
-
-  // Lookup kode pos hanya pelengkap, tidak menghalangi pengisian alamat.
-  Future<void> _loadAddressInfo(String villageId) async {
-    final request = ++_addressRequest;
+    setState(() { _clearRates(); _loadingRates = true; });
+    final generation = _rateGeneration;
+    final cancel = CancelToken();
+    _rateCancel = cancel;
     try {
       final token = await _bearerToken();
-      final response = await ApiClient.dio.get<dynamic>(
-        '/wilayah/alamat/$villageId',
-        options: Options(headers: {'Authorization': 'Bearer $token'}),
-      );
-      final body = response.data;
-      if (body is! Map || body['success'] != true || body['data'] is! Map) return;
-      final code = (body['data'] as Map)['kode_pos']?.toString();
-      if (!mounted || request != _addressRequest || _villageId != villageId) return;
-      setState(() { _postalCode = code; });
-    } catch (_) {
-      // Alamat detail opsional; pemilihan desa tetap dapat digunakan.
+      if (!mounted || generation != _rateGeneration) return;
+      final rates = await const MengantarService().rates(destination.id, kg, token, cancel);
+      if (!mounted || generation != _rateGeneration) return;
+      setState(() { _rates = rates; _loadingRates = false; _ratesChecked = true; });
+    } catch (e) {
+      if (!mounted || generation != _rateGeneration || cancel.isCancelled) return;
+      setState(() { _loadingRates = false; _rateError = _apiError(e, 'Gagal memeriksa ongkir.'); });
     }
   }
+  Widget _addressFields() {
+    final destination = _destination;
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      OutlinedButton.icon(
+        onPressed: _pickDestination,
+        icon: const Icon(Icons.location_on_outlined),
+        label: Text(destination == null ? 'Cari wilayah atau kode pos' : '${destination.label} • ${destination.zip}', textAlign: TextAlign.start),
+      ),
+      const SizedBox(height: 12),
+      field('Alamat Lengkap', address, lines: 3),
+    ]);
+  }
 
-  String _regionName(List<_RegionOption> regions, String? id) {
-    for (final option in regions) {
-      if (option.id == id) return option.name;
-    }
-    return '-';
+  // Prioritas operasional; kode tetap mengikuti kontrak Store Pesanan.
+  static const _preferredCouriers = ['spx', 'JT', 'JNE', 'pos'];
+
+  Widget _courierTile(MengantarCourier rate, int cheapest) {
+    final selected = _courier == rate;
+    final normal = rate.normal!;
+    final special = rate.special!;
+    final isCheapest = special == cheapest;
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: Material(
+        color: selected ? const Color(0xFFE8F1FA) : const Color(0xFFF7FAFE),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: BorderSide(color: selected ? AppTheme.navy : const Color(0xFFDCE7F3)),
+        ),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: () {
+            HapticFeedback.selectionClick();
+            setState(() => _courier = rate);
+            _scheduleDraft();
+          },
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: Icon(selected ? Icons.check_circle : Icons.radio_button_unchecked, color: AppTheme.navy, size: 21),
+              ),
+              const SizedBox(width: 10),
+              Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(rate.name, style: const TextStyle(fontWeight: FontWeight.w600)),
+                const SizedBox(height: 3),
+                Text(rate.eta, style: const TextStyle(fontSize: 12, color: Colors.black54)),
+                if (isCheapest) const Padding(
+                  padding: EdgeInsets.only(top: 4),
+                  child: Text('Termurah', style: TextStyle(fontSize: 11, color: Color(0xFF177245), fontWeight: FontWeight.w600)),
+                ),
+              ])),
+              const SizedBox(width: 8),
+              Flexible(child: Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
+                if (normal != special) Text(
+                  'Normal ${rupiah(normal)}', textAlign: TextAlign.end,
+                  style: TextStyle(fontSize: 11, color: Colors.black54, decoration: normal > special ? TextDecoration.lineThrough : null),
+                ),
+                Text(rupiah(special), textAlign: TextAlign.end, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: AppTheme.navy)),
+                if (normal > special) Text(
+                  'Hemat ${rupiah(normal - special)}', textAlign: TextAlign.end,
+                  style: const TextStyle(fontSize: 11, color: Color(0xFF177245)),
+                ),
+              ])),
+            ]),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _shippingFields() {
+    final destination = _destination;
+    final available = destination == null ? <MengantarCourier>[] : _rates.where((r) => r.supports(destination, cod: _needsCod)).toList();
+    final preferred = available.where((r) => _preferredCouriers.contains(r.code)).toList()
+      ..sort((a, b) => _preferredCouriers.indexOf(a.code).compareTo(_preferredCouriers.indexOf(b.code)));
+    final others = available.where((r) => !_preferredCouriers.contains(r.code)).toList()
+      ..sort((a, b) {
+        final byPrice = a.special!.compareTo(b.special!);
+        return byPrice != 0 ? byPrice : a.code.compareTo(b.code);
+      });
+    // Bandingkan hanya layanan yang lolos validasi wilayah dan metode pembayaran.
+    final cheapest = available.isEmpty ? 0 : available.map((r) => r.special!).reduce((a, b) => a < b ? a : b);
+    final nonCodAvailable = destination == null ? 0 : _rates.where((r) => r.supports(destination, cod: false)).length;
+    final kg = _weightKg;
+    final validWeight = kg != null && kg.isFinite && kg >= .01;
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      TextFormField(
+        controller: _weight,
+        keyboardType: const TextInputType.numberWithOptions(decimal: true),
+        decoration: const InputDecoration(labelText: 'Berat paket (kg)', prefixIcon: Icon(Icons.monitor_weight_outlined)),
+        onTapOutside: (_) => FocusManager.instance.primaryFocus?.unfocus(),
+        onChanged: (_) => setState(_clearRates),
+        validator: (_) {
+          final value = _weightKg;
+          return value == null || !value.isFinite || value < .01 ? 'Berat minimal 0,01 kg' : null;
+        },
+      ),
+      const SizedBox(height: 10),
+      FilledButton.icon(
+        onPressed: destination == null || !destination.valid || !validWeight || _loadingRates ? null : () {
+          FocusManager.instance.primaryFocus?.unfocus();
+          _checkRates();
+        },
+        icon: const Icon(Icons.local_shipping_outlined),
+        label: Text(_loadingRates ? 'Memeriksa ongkir...' : _ratesChecked ? 'Cek ulang ongkir' : 'Cek Ongkir'),
+      ),
+      if (_loadingRates) const Padding(padding: EdgeInsets.only(top: 10), child: LinearProgressIndicator()),
+      const SizedBox(height: 14),
+      Row(children: [
+        const Expanded(child: Text('Pilih Ekspedisi', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: AppTheme.navy))),
+        Text(payment, style: const TextStyle(fontSize: 12, color: Colors.black54)),
+      ]),
+      const SizedBox(height: 6),
+      if (destination == null)
+        const Text('Pilih wilayah pengiriman di bagian Alamat terlebih dahulu.', style: TextStyle(fontSize: 12, color: Colors.black54))
+      else if (!validWeight)
+        const Text('Isi berat paket yang valid untuk memeriksa ongkir.', style: TextStyle(fontSize: 12, color: Colors.black54))
+      else if (_loadingRates)
+        const Text('Mengambil daftar ekspedisi dari Mengantar...', style: TextStyle(fontSize: 12, color: Colors.black54))
+      else if (_rateError != null) ...[
+        Text(_rateError!, style: const TextStyle(fontSize: 12, color: Colors.red)),
+        TextButton(onPressed: _checkRates, child: const Text('Coba lagi')),
+      ] else if (!_ratesChecked)
+        const Text('Tekan Cek Ongkir untuk menampilkan pilihan ekspedisi.', style: TextStyle(fontSize: 12, color: Colors.black54))
+      else if (available.isEmpty)
+        Text(_needsCod && nonCodAvailable > 0
+          ? 'Ada $nonCodAvailable layanan untuk NON COD/POR, tetapi dukungan COD belum terkonfirmasi. Periksa metode pembayaran di bagian Pembayaran.'
+          : 'Belum ada layanan dengan tarif dan dukungan yang terkonfirmasi untuk alamat serta metode pembayaran ini.', style: const TextStyle(fontSize: 12, color: Colors.black54))
+      else
+        Text('${available.length} ekspedisi tersedia • pilih salah satu', style: const TextStyle(fontSize: 12, color: Colors.black54)),
+      if (preferred.isNotEmpty) ...[
+        const Padding(
+          padding: EdgeInsets.only(top: 12),
+          child: Text('Ekspedisi Prioritas', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: AppTheme.navy)),
+        ),
+        for (final rate in preferred) _courierTile(rate, cheapest),
+      ],
+      if (others.isNotEmpty) ...[
+        const Padding(
+          padding: EdgeInsets.only(top: 14),
+          child: Text('Ekspedisi Lainnya', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: AppTheme.navy)),
+        ),
+        for (final rate in others) _courierTile(rate, cheapest),
+      ],
+      if (_validCourier) Padding(padding: const EdgeInsets.only(top: 10), child: Text('Dipilih: ${_courier!.name} • ${rupiah(shipping)}', style: const TextStyle(color: AppTheme.navy, fontWeight: FontWeight.w600))),
+      const SizedBox(height: 8),
+      const Text('Tarif sesuai API Mengantar untuk wilayah dan berat yang dipilih. Tarif setelah diskon otomatis masuk ke total pesanan. Biaya COD Mengantar belum dihitung pada endpoint ini.', style: TextStyle(fontSize: 11, color: Colors.black54)),
+    ]);
   }
 
   // Bottom sheet searchable; mencari dari data API yang sudah dimuat.
@@ -467,67 +491,22 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
     );
   }
 
-  Widget _regionDropdown({
-    required String label,
-    required String? selected,
-    required List<_RegionOption> options,
-    required bool loading,
-    required ValueChanged<String?> onChanged,
-    String? error,
-    VoidCallback? retry,
-    bool enabled = true,
-  }) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 13),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          _searchSelector(
-            label: label,
-            selectedLabel: _regionName(options, selected) == '-' ? null : _regionName(options, selected),
-            onTap: enabled && !loading && options.isNotEmpty
-                ? () async {
-                    final chosen = await _searchOption<_RegionOption>(
-                      title: 'Cari $label',
-                      options: options,
-                      labelOf: (region) => region.name,
-                    );
-                    if (chosen != null && mounted) onChanged(chosen.id);
-                  }
-                : null,
-          ),
-          if (loading) const LinearProgressIndicator(),
-          if (error != null) ...[
-            const SizedBox(height: 5),
-            Text(error, style: const TextStyle(color: Colors.red, fontSize: 12)),
-            if (retry != null) Align(
-              alignment: Alignment.centerLeft,
-              child: TextButton(onPressed: retry, child: const Text('Coba Lagi')),
-            ),
-          ],
-        ],
-      ),
-    );
-  }
-
   GlobalKey<FormState> _formKey = GlobalKey<FormState>();
   final _picker = ImagePicker();
 
   final buyer = TextEditingController();
   final phone = TextEditingController(text: '62');
-  final province = TextEditingController();
-  final city = TextEditingController();
-  final district = TextEditingController();
-  final village = TextEditingController();
   final address = TextEditingController();
 
   final cod = TextEditingController(text: '0');
   final nonCod = TextEditingController(text: '0');
   final dp = TextEditingController(text: '0');
+  final por = TextEditingController(text: '0');
 
   final List<_ProductInput> products = [_ProductInput()];
 
   bool _submitting = false;
+  double? _uploadProgress;
   // Jika respons POST tidak diterima, jangan otomatis kirim ulang pesanan.
   bool _submissionUncertain = false;
   String? _uncertainOrderNumber;
@@ -538,12 +517,190 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
   DateTime chatDate = DateTime.now();
   DateTime orderDate = DateTime.now();
 
+  Timer? _draftTimer;
+  Future<void> _draftQueue = Future<void>.value();
+  Map<String, dynamic>? _pendingDraft;
+  int? _draftUser;
+  bool _draftBusy = true;
+  bool _draftMuted = false;
+  bool _draftDirty = false;
+  bool _draftError = false;
+  String? _lastDraftJson;
+  List<TextEditingController> get _draftControllers => [buyer, phone, address, cod, nonCod, dp, por, _weight];
+
+  Future<Directory> _draftDirectory(int user) async {
+    final root = await getApplicationSupportDirectory();
+    final environment = Uri.encodeComponent(ApiClient.dio.options.baseUrl);
+    return Directory('${root.path}/ddk_order_drafts/$environment/$user');
+  }
+  void _listenProduct(_ProductInput item) {
+    item.qty.addListener(_scheduleDraft);
+    item.noteEditor.addListener(_scheduleDraft);
+  }
+  void _scheduleDraft() {
+    if (_draftMuted || _draftBusy || _pendingDraft != null || _draftUser == null || _submitting) return;
+    if (!_hasUnsavedChanges && _lastDraftJson == null) return;
+    _draftDirty = true;
+    _draftTimer?.cancel();
+    _draftTimer = Timer(const Duration(milliseconds: 900), () { unawaited(_flushDraft()); });
+  }
+  Map<String, dynamic> _draftSnapshot({bool sending = false}) => {
+    'buyer': buyer.text, 'phone': phone.text, 'address': address.text,
+    'destination': _destination?.data, 'weight': _weight.text,
+    'payment': payment, 'cod': cod.text, 'nonCod': nonCod.text, 'dp': dp.text, 'por': por.text,
+    'proof': paymentProof?.path, 'chat': chatDate.toIso8601String(), 'order': orderDate.toIso8601String(),
+    'uncertain': sending || _submissionUncertain,
+    'number': _uncertainOrderNumber ?? _orderNumber,
+    'products': products.map((p) => {'category': p.categoryId, 'product': p.product, 'sku': p.sku, 'variant': p.variant, 'hpp': p.hpp,
+      'qty': p.qty.text, 'note': p.noteEditor.document.toDelta().toJson(), 'photos': p.photos.map((f) => f.path).toList()}).toList(),
+  };
+  Future<void> _flushDraft({bool sending = false}) {
+    _draftTimer?.cancel();
+    final user = _draftUser;
+    if (user == null || _draftMuted || _draftBusy || _pendingDraft != null || (!_draftDirty && !sending)) return _draftQueue;
+    _draftDirty = false;
+    final snapshot = jsonEncode(_draftSnapshot(sending: sending));
+    _draftQueue = _draftQueue.then((_) async {
+      try {
+        if (_lastDraftJson == snapshot) return;
+        final dir = await _draftDirectory(user);
+        await dir.create(recursive: true);
+        final temp = File('${dir.path}/draft.tmp');
+        await temp.writeAsString(snapshot, flush: true);
+        await temp.rename('${dir.path}/draft.json');
+        _lastDraftJson = snapshot;
+        if (mounted && _draftError) setState(() => _draftError = false);
+      } catch (_) {
+        _draftDirty = true;
+        if (mounted && !_draftError) setState(() => _draftError = true);
+      }
+    });
+    return _draftQueue;
+  }
+  Future<void> _loadDraft(int user) async {
+    if (_draftUser == user) return;
+    _draftUser = user;
+    try {
+      final dir = await _draftDirectory(user);
+      final file = File('${dir.path}/draft.json');
+      if (await file.exists()) {
+        final raw = jsonDecode(await file.readAsString());
+        if (raw is Map && mounted) setState(() => _pendingDraft = Map<String, dynamic>.from(raw));
+      }
+    } catch (_) { if (mounted) setState(() => _draftError = true); }
+    finally { if (mounted) setState(() => _draftBusy = false); }
+  }
+  Future<XFile> _persistDraftPhoto(XFile file) async {
+    final user = _draftUser;
+    if (user == null) return file;
+    final dir = await _draftDirectory(user);
+    final media = Directory('${dir.path}/media');
+    await media.create(recursive: true);
+    // Batasi ruang draft agar file lama tidak memenuhi penyimpanan perangkat.
+    var bytes = 0;
+    await for (final entry in media.list()) { if (entry is File) bytes += await entry.length(); }
+    if (bytes + await file.length() > 150 * 1024 * 1024) {
+      throw StateError('Penyimpanan draft mencapai 150 MB. Simpan atau buang draft terlebih dahulu.');
+    }
+    final ext = file.name.split('.').last.toLowerCase();
+    final target = '${media.path}/${DateTime.now().microsecondsSinceEpoch}.$ext';
+    await File(file.path).copy(target);
+    return XFile(target);
+  }
+  Future<void> _clearDraft() async {
+    _draftTimer?.cancel(); _draftDirty = false;
+    final user = _draftUser;
+    await _draftQueue;
+    _lastDraftJson = null;
+    _draftDirty = false;
+    if (user == null) return;
+    try {
+      final dir = await _draftDirectory(user);
+      if (await dir.exists()) await dir.delete(recursive: true);
+    } catch (_) { if (mounted) setState(() => _draftError = true); }
+  }
+  Future<void> _discardDraft() async {
+    if (_pendingDraft?['uncertain'] == true) { showMessage('Lanjutkan draft untuk memeriksa status simpan dahulu.'); return; }
+    setState(() => _draftBusy = true);
+    await _clearDraft();
+    if (mounted) setState(() { _pendingDraft = null; _draftBusy = false; });
+  }
+  Future<void> _restoreDraft() async {
+    final draft = _pendingDraft;
+    if (draft == null || _draftBusy) return;
+    setState(() => _draftBusy = true);
+    _draftMuted = true;
+    final restored = <_ProductInput>[];
+    try {
+      final rawProducts = draft['products'];
+      if (rawProducts is! List || rawProducts.isEmpty) throw const FormatException('Draft produk tidak valid.');
+      for (final raw in rawProducts) {
+        if (raw is! Map || raw['note'] is! List) throw const FormatException('Draft catatan tidak valid.');
+        final controller = QuillController(document: Document.fromJson(raw['note'] as List), selection: const TextSelection.collapsed(offset: 0));
+        final item = _ProductInput(editor: controller);
+        item.categoryId = int.tryParse('${raw['category']}');
+        item.product = raw['product']?.toString(); item.sku = raw['sku']?.toString(); item.variant = raw['variant']?.toString();
+        item.hpp = num.tryParse('${raw['hpp']}'); item.qty.text = raw['qty']?.toString() ?? '1';
+        if (raw['photos'] is List) {
+          for (final path in raw['photos'] as List) {
+            if (path is String && await File(path).exists()) item.photos.add(XFile(path));
+          }
+        }
+        restored.add(item);
+      }
+      final proof = draft['proof'];
+      final restoredProof = proof is String && await File(proof).exists() ? XFile(proof) : null;
+      if (!mounted) { for (final p in restored) { p.dispose(); } return; }
+      final dest = draft['destination'];
+      setState(() {
+        for (final p in products) { p.dispose(); }
+        products..clear()..addAll(restored);
+        for (final p in products) { _listenProduct(p); }
+        buyer.text = draft['buyer']?.toString() ?? ''; phone.text = draft['phone']?.toString() ?? '62'; address.text = draft['address']?.toString() ?? '';
+        _destination = dest is Map ? MengantarAddress(dest) : null; _clearRates(); _weight.text = draft['weight']?.toString() ?? '1';
+        payment = ['COD','NON COD','DP','POR'].contains(draft['payment']) ? draft['payment'] as String : 'COD';
+        cod.text = draft['cod']?.toString() ?? '0'; nonCod.text = draft['nonCod']?.toString() ?? '0'; dp.text = draft['dp']?.toString() ?? '0'; por.text = draft['por']?.toString() ?? '0';
+        paymentProof = restoredProof; chatDate = DateTime.tryParse('${draft['chat']}') ?? DateTime.now(); orderDate = DateTime.tryParse('${draft['order']}') ?? DateTime.now();
+        if (draft['uncertain'] == true && draft['number'] is String) { _submissionUncertain = true; _uncertainOrderNumber = draft['number'] as String; _orderNumber = _uncertainOrderNumber; }
+        _pendingDraft = null;
+      });
+      if (!_submissionUncertain) {
+        for (final item in restored) {
+          final category = item.categoryId; final sku = item.sku; final product = item.product;
+          if (category == null) continue;
+          await _selectCategory(item, category);
+          if (!mounted) return;
+          final options = _productsByCategory[category] ?? [];
+          for (final option in options) {
+            if (option.name != product) continue;
+            for (final variant in option.variants) {
+              if (variant.sku == sku) { setState(() { item.product = option.name; item.sku = sku; item.variant = variant.name; item.hpp = variant.hpp; }); break; }
+            }
+          }
+        }
+        showMessage('Draft dipulihkan. Cek ulang ekspedisi, produk, dan foto sebelum menyimpan.');
+      }
+    } catch (_) {
+      if (_pendingDraft != null) { for (final p in restored) { p.dispose(); } }
+      if (mounted) showMessage('Draft tidak dapat dipulihkan sepenuhnya. Periksa isian.');
+    } finally {
+      _draftMuted = false;
+      if (mounted) { setState(() => _draftBusy = false); _scheduleDraft(); }
+    }
+  }
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.inactive || state == AppLifecycleState.paused) unawaited(_flushDraft());
+  }
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    for (final c in _draftControllers) { c.addListener(_scheduleDraft); }
+    _listenProduct(products.first);
     _loadOrderIdentity();
     _loadCategories();
-    _loadProvinces();
   }
 
   Future<void> _loadOrderIdentity() async {
@@ -591,6 +748,7 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
         _responsibleUserId = id;
         _loadingIdentity = false;
       });
+      await _loadDraft(id);
     } catch (error) {
       if (!mounted) return;
       String message = 'Gagal mengambil nomor pesanan dari Laravel.';
@@ -617,17 +775,19 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    unawaited(_flushDraft());
+    _draftTimer?.cancel();
+    _rateCancel?.cancel();
     for (final controller in [
       buyer,
       phone,
-      province,
-      city,
-      district,
-      village,
       address,
       cod,
       nonCod,
       dp,
+      por,
+      _weight,
     ]) {
       controller.dispose();
     }
@@ -640,26 +800,38 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
   }
 
   int amount(TextEditingController controller) {
-    return int.tryParse(controller.text.trim()) ?? 0;
+    final value = int.tryParse(controller.text.trim()) ?? 0;
+    return value < 0 ? 0 : value;
   }
 
-  // Hanya komponen pembayaran yang sesuai metode yang dihitung.
-  int get nilaiCod => payment == 'COD' || payment == 'DP' ? amount(cod) : 0;
+  // Nominal pembayaran merupakan nilai akhir yang diinput CS.
+  // Ongkir hanya informasi ekspedisi, tidak ditambahkan otomatis.
+  int get nilaiCod => _needsCod ? amount(cod) : 0;
   int get nilaiNonCod => payment == 'NON COD' ? amount(nonCod) : 0;
-  int get nilaiDp => payment == 'DP' ? amount(dp) : 0;
+  int get nilaiDp => payment == 'DP' || payment == 'POR' ? amount(dp) : 0;
+  int get nilaiPor => payment == 'POR' ? amount(por) : 0;
+  int get subtotalProduk => (_needsCod ? amount(cod) : 0) +
+      (payment == 'NON COD' ? amount(nonCod) : 0) + nilaiDp +
+      (payment == 'POR' ? amount(por) : 0);
+  int get totalPrice => subtotalProduk;
 
-  // Total nominal yang benar-benar akan dikirim sebagai total_harga.
-  int get totalPrice => nilaiCod + nilaiNonCod + nilaiDp;
-
-  void _changePayment(String nextPayment) {
+  Future<void> _changePayment(String nextPayment) async {
+    if (nextPayment == payment) return;
+    if (subtotalProduk > 0 || paymentProof != null) {
+      final confirmed = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
+        title: const Text('Ubah metode pembayaran?'),
+        content: const Text('Nominal pembayaran dan bukti transfer sebelumnya akan dikosongkan. Produk dan alamat tetap tersimpan.'),
+        actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Batal')), FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Ubah'))],
+      ));
+      if (confirmed != true || !mounted) return;
+    }
     setState(() {
       payment = nextPayment;
-      // Hilangkan nominal lama ketika mengganti metode pembayaran.
-      cod.text = '0';
-      nonCod.text = '0';
-      dp.text = '0';
+      cod.text = '0'; nonCod.text = '0'; dp.text = '0'; por.text = '0';
       paymentProof = null;
+      if (!_validCourier) _courier = null;
     });
+    _scheduleDraft();
   }
 
   // Perhitungan HPP dari master produk Laravel.
@@ -674,7 +846,7 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
 
   // Harga jual satuan dihitung dari total transaksi / seluruh pcs.
   double get hargaJualOtomatis => totalJumlahProduk > 0
-      ? nilaiTransaksi / totalJumlahProduk
+      ? subtotalProduk / totalJumlahProduk
       : 0;
 
   String hargaJualApi() => hargaJualOtomatis.toStringAsFixed(2);
@@ -717,20 +889,22 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
             orderDate.hour, orderDate.minute, orderDate.second);
       }
     });
+    _scheduleDraft();
   }
 
   Future<void> selectPaymentProof() async {
     try {
-      final file = await _picker.pickImage(
-        source: ImageSource.gallery,
-        imageQuality: 85,
-      );
+      final result = await FilePicker.pickFiles(type: FileType.custom, allowedExtensions: ['jpg', 'jpeg', 'png', 'pdf']);
+      final path = result.isEmpty ? null : result.first.path;
+      final file = path == null ? null : XFile(path);
+      if (file != null && await file.length() > 5 * 1024 * 1024) { showMessage('Bukti bayar maksimal 5 MB.'); return; }
 
       if (!mounted || file == null) return;
 
-      setState(() {
-        paymentProof = file;
-      });
+      final persisted = await _persistDraftPhoto(file);
+      if (!mounted) return;
+      setState(() { paymentProof = persisted; });
+      _scheduleDraft();
     } catch (error) {
       showMessage('Tidak dapat memilih bukti bayar: $error');
     }
@@ -747,9 +921,15 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
         return;
       }
 
-      setState(() {
-        item.photos.addAll(files);
-      });
+      final valid = <XFile>[];
+      for (final file in files) {
+        final ext = file.name.split('.').last.toLowerCase();
+        if (['jpg', 'jpeg', 'png'].contains(ext) && await file.length() <= 5 * 1024 * 1024) valid.add(await _persistDraftPhoto(file));
+      }
+      if (!mounted || !products.contains(item)) return;
+      if (valid.length != files.length) showMessage('Foto harus JPG/PNG dan maksimal 5 MB per file.');
+      setState(() { item.photos.addAll(valid); });
+      _scheduleDraft();
     } catch (error) {
       showMessage('Tidak dapat memilih foto produk: $error');
     }
@@ -810,7 +990,22 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
     if (status == 401) lines.add('Sesi login tidak valid. Login ulang.');
     if (status == 403) lines.add('Akun tidak memiliki hak akses membuat pesanan.');
     if (status == 404) lines.add('Endpoint atau data pesanan tidak ditemukan.');
-    if (status == 422) lines.add('Periksa field yang disebut dalam validasi.');
+    if (status == 422) {
+      lines.add('Periksa field yang disebut dalam validasi.');
+      final errors = body is Map ? body['errors'] : null;
+      if (errors is Map && errors.containsKey('tanggal')) {
+        final request = error.requestOptions.data;
+        if (request is FormData) {
+          for (final field in request.fields) {
+            if (field.key == 'tanggal') {
+              lines.add('Waktu input dikirim: ${field.value}');
+              break;
+            }
+          }
+        }
+        lines.add('Periksa kesesuaian jam HP dan waktu/timezone Laravel.');
+      }
+    }
     if (status == 409) lines.add('Nomor pesanan bentrok; muat ulang nomor pesanan.');
     if (status != null && status >= 500) {
       lines.add('Terjadi kesalahan server. Periksa log Laravel berdasarkan waktu dan nomor pesanan.');
@@ -837,8 +1032,11 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
 
   void addProduct() {
     setState(() {
-      products.add(_ProductInput());
+      final item = _ProductInput();
+      _listenProduct(item);
+      products.add(item);
     });
+    _scheduleDraft();
   }
 
   void removeProduct(_ProductInput item) {
@@ -852,14 +1050,14 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
     });
 
     item.dispose();
+    _scheduleDraft();
   }
 
   bool get _hasUnsavedChanges {
     if (buyer.text.trim().isNotEmpty || phone.text.trim() != '62' ||
-        address.text.trim().isNotEmpty || _provinceId != null ||
-        _cityId != null || _districtId != null || _villageId != null ||
+        address.text.trim().isNotEmpty || _destination != null || _weight.text != '1' ||
         payment != 'COD' || paymentProof != null ||
-        nilaiCod != 0 || nilaiNonCod != 0 || nilaiDp != 0 ||
+        nilaiCod != 0 || nilaiNonCod != 0 || nilaiDp != 0 || nilaiPor != 0 ||
         products.length > 1) {
       return true;
     }
@@ -870,7 +1068,7 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
     }
     return products.any((p) => p.categoryId != null || p.product != null ||
         p.variant != null || p.qty.text.trim() != '1' ||
-        p.note.text.trim().isNotEmpty || p.photos.isNotEmpty);
+        p.noteEditor.document.toPlainText().trim().isNotEmpty || p.photos.isNotEmpty);
   }
 
   Future<void> _requestCancel() async {
@@ -900,7 +1098,11 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
       ),
     );
     if (discard == true && mounted) {
+      _draftMuted = true;
+      await _clearDraft();
+      if (!mounted) return;
       _resetFormAfterSuccess();
+      _draftMuted = false;
       _loadOrderIdentity();
       widget.onCancel();
     }
@@ -959,6 +1161,7 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
         _submissionUncertain = false;
         _uncertainOrderNumber = null;
       });
+      _scheduleDraft();
       showMessage('Isian tetap tersimpan. Periksa lagi sebelum menekan Simpan.');
     }
   }
@@ -966,7 +1169,7 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
   void previewOrder() {
     // Tutup keyboard sebelum validasi / membuka preview.
     FocusManager.instance.primaryFocus?.unfocus();
-    if (_submitting || _checkingSubmission) return;
+    if (_submitting || _checkingSubmission || _draftBusy || _pendingDraft != null) return;
     if (_submissionUncertain) {
       showMessage('Status pesanan sebelumnya belum pasti. Periksa dahulu sebelum mengirim ulang.');
       return;
@@ -975,8 +1178,9 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
       showMessage('Nomor pesanan dan akun login belum siap. Muat ulang terlebih dahulu.');
       return;
     }
-    if (!_formKey.currentState!.validate()) {
-      showMessage('Lengkapi semua kolom yang wajib diisi, termasuk Provinsi sampai Desa.');
+    if (!_formKey.currentState!.validate() || buyer.text.trim().isEmpty || address.text.trim().isEmpty || address.text.length > 1000) {
+      setState(_collapsedSections.clear);
+      showMessage('Lengkapi semua kolom yang wajib diisi.');
       return;
     }
 
@@ -987,13 +1191,17 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
       return;
     }
 
-    if (_provinceId == null || _cityId == null ||
-        _districtId == null || _villageId == null) {
-      showMessage('Pilih wilayah lengkap dari Provinsi sampai Desa terlebih dahulu.');
+    final kg = _weightKg;
+    if (_destination == null || !_validCourier || kg == null || !kg.isFinite || kg < .01) {
+      setState(() {
+        _collapsedSections.remove('02 · Alamat Pengiriman');
+        _collapsedSections.remove('03 · Ekspedisi & Ongkir');
+      });
+      showMessage('Pilih wilayah, cek ongkir, dan pilih ekspedisi yang mendukung pembayaran.');
       return;
     }
 
-    if (totalPrice <= 0) {
+    if (subtotalProduk <= 0) {
       showMessage('Nominal ${payment == 'DP' ? 'DP dan sisa COD' : payment} harus lebih dari Rp0.');
       return;
     }
@@ -1012,14 +1220,16 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
     }
 
 
-    if (payment != 'COD' && paymentProof == null) {
-      showMessage('Bukti transfer wajib dilampirkan untuk metode ${payment == 'DP' ? 'DP + Sisa COD' : 'NON COD'}.');
+    if (payment == 'POR' && amount(por) <= 0) {
+      showMessage('Isi sisa pelunasan transfer POR.'); return;
+    }
+    if ((payment == 'NON COD' || payment == 'DP' || (payment == 'POR' && nilaiDp > 0)) && paymentProof == null) {
+      showMessage('Bukti transfer wajib dilampirkan untuk metode $payment.');
       return;
     }
 
-    if (phone.text.trim().startsWith('62') &&
-        !RegExp(r'^62[0-9]{8,13}$').hasMatch(phone.text.trim())) {
-      showMessage('Nomor HP harus diawali 62 dan berisi 10–15 digit.');
+    if (!RegExp(r'^628[0-9]{7,12}$').hasMatch(phone.text.trim())) {
+      showMessage('Nomor HP harus diawali 628 dan berisi 10–15 digit.');
       return;
     }
 
@@ -1038,7 +1248,7 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
         showMessage('Jumlah produk minimal 1.');
         return;
       }
-      if (item.note.text.trim().isEmpty) {
+      if (item.noteEditor.document.toPlainText().trim().isEmpty) {
         showMessage('Catatan Produk wajib diisi untuk setiap produk.');
         return;
       }
@@ -1077,11 +1287,16 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
                 _info('Penanggung Jawab', responsibleName),
                 _info('Pembeli', buyer.text),
                 _info('Telepon', phone.text),
-                _info('Provinsi', _regionName(_provinces, _provinceId)),
-                _info('Kabupaten/Kota', _regionName(_cities, _cityId)),
-                _info('Kecamatan', _regionName(_districts, _districtId)),
-                _info('Desa', _regionName(_villages, _villageId)),
+                _info('Provinsi', _destination!.province),
+                _info('Kabupaten/Kota', _destination!.city),
+                _info('Kecamatan', _destination!.district),
+                _info('Desa', _destination!.village),
+                _info('Kode Pos', _destination!.zip),
                 _info('Alamat', address.text),
+                _info('Ekspedisi', '${_courier!.name} • ${_weight.text} kg'),
+                _info('Subtotal Produk', rupiah(subtotalProduk)),
+                _info('Ongkir normal', rupiah(_courier!.normal!)),
+                _info('Ongkir setelah diskon (info)', rupiah(shipping)),
                 _info('Pembayaran', payment),
                 _info('Jumlah Produk', '${products.length} jenis'),
                 _info('Total HPP', rupiah(totalHpp)),
@@ -1090,6 +1305,7 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
                 _info('COD', rupiah(nilaiCod)),
                 _info('NON COD', rupiah(nilaiNonCod)),
                 _info('DP', rupiah(nilaiDp)),
+                if (payment == 'POR') _info('Pelunasan Transfer', rupiah(nilaiPor)),
                 _info('Total Harga API', rupiah(totalPrice)),
                 const Divider(height: 28),
                 ...products.map(
@@ -1098,7 +1314,7 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
                     child: Text(
                       '${item.product} — ${item.variant ?? '-'} (${item.qty.text} pcs) '
                       '• SKU ${item.sku ?? '-'} • HPP ${rupiah((item.hpp ?? 0).round())} '
-                      '• ${item.photos.length} foto',
+                      '• ${item.photos.length} foto\nCatatan: ${item.noteEditor.document.toPlainText().trim()}',
                     ),
                   ),
                 ),
@@ -1147,42 +1363,26 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
   // ketika pindah tab, sehingga semua input harus dibersihkan secara eksplisit
   // setelah server benar-benar mengembalikan HTTP 201.
   void _resetFormAfterSuccess() {
-    ++_cityRequest;
-    ++_districtRequest;
-    ++_villageRequest;
-    ++_addressRequest;
+    _clearRates();
     for (final item in products) {
       item.dispose();
     }
     buyer.clear();
     phone.text = '62';
-    province.clear();
-    city.clear();
-    district.clear();
-    village.clear();
     address.clear();
     cod.text = '0';
     nonCod.text = '0';
     dp.text = '0';
+    por.text = '0';
+    _weight.text = '1';
     setState(() {
       _formKey = GlobalKey<FormState>();
       products
         ..clear()
         ..add(_ProductInput());
-      _provinceId = null;
-      _cityId = null;
-      _districtId = null;
-      _villageId = null;
-      _postalCode = null;
-      _cities = [];
-      _districts = [];
-      _villages = [];
-      _cityError = null;
-      _districtError = null;
-      _villageError = null;
-      _loadingCities = false;
-      _loadingDistricts = false;
-      _loadingVillages = false;
+      _listenProduct(products.first);
+      _destination = null;
+      _collapsedSections.clear();
       payment = 'COD';
       paymentProof = null;
       chatDate = DateTime.now();
@@ -1193,8 +1393,8 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
     });
   }
 
-  Future<void> _showSaveSuccess(String number, String buyerName) async {
-    await showDialog<void>(
+  Future<bool> _showSaveSuccess(String number, String buyerName) async {
+    return await showDialog<bool>(
       context: context,
       barrierDismissible: false,
       builder: (dialogContext) => AlertDialog(
@@ -1218,36 +1418,42 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
           ],
         ),
         actions: [
+          TextButton(onPressed: () => Navigator.of(dialogContext).pop(true), child: const Text('Buat Pesanan Lagi')),
           FilledButton.icon(
-            onPressed: () => Navigator.of(dialogContext).pop(),
+            onPressed: () => Navigator.of(dialogContext).pop(false),
             icon: const Icon(Icons.receipt_long_outlined),
             label: const Text('Lihat Pesanan Saya'),
           ),
         ],
       ),
-    );
+    ) ?? false;
   }
 
   Future<void> _completeSuccessfulSave(String number, String savedBuyer) async {
     if (!mounted) return;
+    _draftMuted = true;
+    await _clearDraft();
+    if (!mounted) return;
     _resetFormAfterSuccess();
+    _draftMuted = false;
     CsOrderUpdates.orderCreated();
-    await _showSaveSuccess(number, savedBuyer);
+    final addAnother = await _showSaveSuccess(number, savedBuyer);
     if (!mounted) return;
     _loadOrderIdentity();
-    widget.onCancel();
+    if (!addAnother) widget.onCancel();
   }
 
   Future<void> _submitOrder() async {
     FocusManager.instance.primaryFocus?.unfocus();
     if (_submitting || _submissionUncertain || _orderNumber == null || _responsibleUserId == null) return;
-    setState(() => _submitting = true);
+    setState(() { _submitting = true; _uploadProgress = null; });
+    var postStarted = false;
     try {
       final token = await _bearerToken();
       final values = <String, dynamic>{
         'no_pesanan': _orderNumber!,
         'platform': 'meta',
-        'tanggal': _dateTimeApi(orderDate),
+        'tanggal': _dateTimeApi(DateTime.now()),
         'tanggal_order': _dateTimeApi(orderDate),
         'chat_masuk_at': _dateTimeApi(chatDate),
         'user_id': _responsibleUserId!,
@@ -1255,18 +1461,21 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
         'total_hpp': totalHpp,
         'total_harga': totalPrice,
         'total_admin': totalAdmin,
-        'resi_print_count': 0,
-        'provinsi': _provinceId!,
-        'kabupaten_kota': _cityId!,
-        'kecamatan': _districtId!,
-        'desa': _villageId!,
+        'kurir': _courier!.code,
+        'id_alamat_mengantar': _destination!.id,
+        'PROVINCE_NAME': _destination!.province,
+        'CITY_NAME': _destination!.city,
+        'DISTRICT_NAME': _destination!.district,
+        'SUBDISTRICT_NAME': _destination!.village,
+        'ZIP_CODE': _destination!.zip,
         'alamat_lengkap': address.text.trim(),
         'phone': phone.text.trim(),
         'jenis_transaksi': payment == 'NON COD' ? 'non-cod' : payment.toLowerCase(),
-        // Sesuai metode: COD saja, NON COD saja, atau DP + sisa COD.
+        // Nominal sesuai metode, tanpa penambahan ongkir otomatis.
         'cod': nilaiCod,
         'non_cod': nilaiNonCod,
         'dp': nilaiDp,
+        'por': nilaiPor,
       };
       if (paymentProof != null) {
         final file = File(paymentProof!.path);
@@ -1286,9 +1495,7 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
         values['$prefix[jumlah]'] = amount(item.qty);
         values['$prefix[hpp]'] = item.hpp ?? 0;
         values['$prefix[harga]'] = hargaJualApi();
-        // Backend masih mensyaratkan custom: isi placeholder tanpa kolom UI.
-        values['$prefix[custom]'] = '-';
-        values['$prefix[catatan]'] = item.note.text.trim();
+        values['$prefix[catatan]'] = csProductNoteForApi(item.noteEditor);
         values['$prefix[status_pesanan]'] = 0;
         for (var j = 0; j < item.photos.length; j++) {
           final photo = item.photos[j];
@@ -1304,9 +1511,17 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
           );
         }
       }
+      await _flushDraft(sending: true);
+      if (!mounted) return;
+      postStarted = true;
       final result = await ApiClient.dio.post<dynamic>(
         '/pesanan/store',
         data: FormData.fromMap(values),
+        onSendProgress: (sent, total) {
+          if (!mounted || total <= 0) return;
+          final value = (sent / total).clamp(0.0, 1.0).toDouble();
+          if (_uploadProgress == null || value - _uploadProgress! >= .05 || value == 1) setState(() => _uploadProgress = value);
+        },
         options: Options(
           headers: {'Authorization': 'Bearer $token', 'Accept': 'application/json'},
           contentType: 'multipart/form-data',
@@ -1322,19 +1537,19 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
             '${savedBody is Map ? (savedBody['message'] ?? savedBody['error'] ?? savedBody['data']) : savedBody}');
       }
       if (!mounted) return;
-      final savedNumber = (result.data['data'] is Map
-              ? (result.data['data'] as Map)['no_pesanan']?.toString()
-              : null) ?? _orderNumber!;
+      final savedData = savedBody['data'];
+      final savedOrder = savedData is Map ? savedData['pesanan'] : null;
+      final savedNumber = (savedOrder is Map ? savedOrder['no_pesanan']?.toString() : null) ?? _orderNumber!;
       final savedBuyer = buyer.text.trim();
       await _completeSuccessfulSave(savedNumber, savedBuyer);
     } on DioException catch (error) {
       if (!mounted) return;
       final status = error.response?.statusCode;
       final detail = _submissionErrorDetail(error);
-      if (status == 409) {
+      if (postStarted && status == 409) {
         // Form tidak dihapus, hanya minta nomor pesanan baru.
         _loadOrderIdentity();
-      } else if (status == null) {
+      } else if (postStarted && (status == null || status >= 500)) {
         setState(() {
           _submissionUncertain = true;
           _uncertainOrderNumber = _orderNumber;
@@ -1343,10 +1558,14 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
       await _showDetailedError('Gagal Menyimpan Pesanan', detail);
     } catch (error) {
       if (!mounted) return;
+      if (postStarted) setState(() { _submissionUncertain = true; _uncertainOrderNumber = _orderNumber; });
       await _showDetailedError('Gagal Menyimpan Pesanan',
           'Gagal memproses permintaan: $error');
     } finally {
-      if (mounted) setState(() => _submitting = false);
+      if (mounted) {
+        setState(() { _submitting = false; _uploadProgress = null; });
+        if (_hasUnsavedChanges) { _draftDirty = true; unawaited(_flushDraft()); }
+      }
     }
   }
 
@@ -1372,7 +1591,7 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
   }
 
   Widget section(String title, List<Widget> children) {
-    return Container(
+    return IgnorePointer(ignoring: _submissionUncertain && !title.startsWith('Status Pesanan'), child: Container(
       margin: const EdgeInsets.only(bottom: 14),
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
@@ -1383,19 +1602,16 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text(
-            title,
-            style: const TextStyle(
-              color: AppTheme.navy,
-              fontSize: 16,
-              fontWeight: FontWeight.bold,
-            ),
-          ),
-          const SizedBox(height: 16),
-          ...children,
+          InkWell(onTap: () {
+            FocusManager.instance.primaryFocus?.unfocus();
+            setState(() { if (!_collapsedSections.remove(title)) _collapsedSections.add(title); });
+          }, child: Row(children: [Expanded(child: Text(title, style: const TextStyle(color: AppTheme.navy, fontSize: 16, fontWeight: FontWeight.bold))),
+            Icon(_collapsedSections.contains(title) ? Icons.expand_more : Icons.expand_less, color: AppTheme.navy),
+          ])),
+          Offstage(offstage: _collapsedSections.contains(title), child: ExcludeFocus(excluding: _collapsedSections.contains(title), child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [const SizedBox(height: 16), ...children]))),
         ],
       ),
-    );
+    ));
   }
 
   Widget field(
@@ -1413,6 +1629,7 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
         controller: controller,
         onTapOutside: (_) => FocusManager.instance.primaryFocus?.unfocus(),
         maxLines: lines,
+        maxLength: controller == address ? 1000 : null,
         keyboardType: keyboard,
         inputFormatters: formatters,
         onChanged: onChanged,
@@ -1428,8 +1645,8 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
           }
 
           if (controller == phone &&
-              !RegExp(r'^62[0-9]{8,13}$').hasMatch(text)) {
-            return 'Nomor HP harus diawali 62';
+              !RegExp(r'^628[0-9]{7,12}$').hasMatch(text)) {
+            return 'Nomor HP harus diawali 628';
           }
 
           return null;
@@ -1461,6 +1678,28 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
         ),
       ),
     );
+  }
+
+  Future<void> _copyPreviousNote(_ProductInput item, int index) async {
+    if (index <= 0 || !products.contains(item)) return;
+    final source = products[index - 1].noteEditor.document;
+    if (source.toPlainText().trim().isEmpty) { showMessage('Catatan produk sebelumnya masih kosong.'); return; }
+    if (item.noteEditor.document.toPlainText().trim().isNotEmpty) {
+      final confirmed = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
+        title: const Text('Ganti catatan produk?'), content: const Text('Isi catatan saat ini akan diganti dengan catatan produk sebelumnya.'),
+        actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Batal')), FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Salin'))],
+      ));
+      if (confirmed != true || !mounted || !products.contains(item)) return;
+    }
+    FocusManager.instance.primaryFocus?.unfocus();
+    final previous = item.noteEditor;
+    final copied = Document.fromJson(jsonDecode(jsonEncode(source.toDelta().toJson())) as List);
+    final replacement = QuillController(document: copied, selection: const TextSelection.collapsed(offset: 0));
+    previous.removeListener(_scheduleDraft);
+    replacement.addListener(_scheduleDraft);
+    setState(() => item.noteEditor = replacement);
+    WidgetsBinding.instance.addPostFrameCallback((_) => previous.dispose());
+    _scheduleDraft();
   }
 
   Widget productCard(_ProductInput item, int index) {
@@ -1548,6 +1787,7 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
                   item.sku = null;
                   item.hpp = null;
                 });
+                _scheduleDraft();
               }
             },
           ),
@@ -1568,6 +1808,7 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
                   item.variant = chosen.name;
                   item.hpp = chosen.hpp;
                 });
+                _scheduleDraft();
               }
             },
           ),
@@ -1582,15 +1823,14 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
             child: Text(item.hpp == null ? '-' : rupiah(item.hpp!.round()), style: const TextStyle(fontWeight: FontWeight.w600)),
           ),
           const SizedBox(height: 13),
-          field(
-            'Jumlah',
-            item.qty,
-            keyboard: TextInputType.number,
-            formatters: [FilteringTextInputFormatter.digitsOnly],
-            onChanged: (_) => setState(() {}),
-          ),
+          Row(children: [
+            IconButton(tooltip: 'Kurangi jumlah', onPressed: () { final n = amount(item.qty); if (n > 1) setState(() => item.qty.text = '${n - 1}'); }, icon: const Icon(Icons.remove_circle_outline)),
+            Expanded(child: field('Jumlah', item.qty, keyboard: TextInputType.number, formatters: [FilteringTextInputFormatter.digitsOnly], onChanged: (_) => setState(() {}))),
+            IconButton(tooltip: 'Tambah jumlah', onPressed: () => setState(() => item.qty.text = '${amount(item.qty) + 1}'), icon: const Icon(Icons.add_circle_outline)),
+          ]),
           _info('Subtotal HPP', rupiah(((item.hpp ?? 0) * amount(item.qty)).round())),
-          field('Catatan Produk', item.note, lines: 2),
+          if (index > 0) Align(alignment: Alignment.centerRight, child: TextButton.icon(onPressed: () => _copyPreviousNote(item, index), icon: const Icon(Icons.content_copy, size: 16), label: const Text('Salin catatan produk sebelumnya'))),
+          CsProductNoteEditor(key: ObjectKey(item.noteEditor), controller: item.noteEditor),
           OutlinedButton.icon(
             onPressed: () => selectProductPhotos(item),
             icon: const Icon(Icons.add_photo_alternate_outlined),
@@ -1611,6 +1851,8 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
                         width: 75,
                         height: 75,
                         fit: BoxFit.cover,
+                        cacheWidth: 180,
+                        cacheHeight: 180,
                       ),
                     ),
                     Positioned(
@@ -1621,6 +1863,7 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
                           setState(() {
                             item.photos.remove(photo);
                           });
+                          _scheduleDraft();
                         },
                         child: const CircleAvatar(
                           radius: 11,
@@ -1648,6 +1891,54 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
     );
   }
 
+  Widget _summaryPanel() {
+    final canPreview = !_submitting && !_checkingSubmission && !_submissionUncertain && !_loadingIdentity && !_draftBusy && _pendingDraft == null && _orderNumber != null;
+    return Container(
+      margin: const EdgeInsets.only(bottom: 14),
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: const Color(0xFFE5EBF2)),
+      ),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        const Row(children: [
+          Icon(Icons.receipt_long_outlined, color: AppTheme.navy),
+          SizedBox(width: 8),
+          Expanded(child: Text('06 · Ringkasan Transaksi', style: TextStyle(color: AppTheme.navy, fontSize: 16, fontWeight: FontWeight.bold))),
+        ]),
+        const SizedBox(height: 10),
+        _info('Jumlah produk', '${products.length} jenis • $totalJumlahProduk pcs'),
+        _info('Total HPP', rupiah(totalHpp)),
+        _info('Subtotal barang', rupiah(subtotalProduk)),
+        _info('Ekspedisi', _validCourier ? '${_courier!.name} • ${_weight.text} kg' : 'Belum dipilih'),
+        _info('Ongkir normal', _validCourier ? rupiah(_courier!.normal!) : '-'),
+        _info('Diskon ongkir', _validCourier ? rupiah(_courier!.normal! - shipping) : '-'),
+        _info('Ongkir diskon (info)', _validCourier ? rupiah(shipping) : 'Belum dipilih'),
+        _info('Admin COD', rupiah(totalAdmin)),
+        const Divider(height: 20),
+        _info('Pembayaran', payment),
+        if (_needsCod) _info('COD', rupiah(nilaiCod)),
+        if (payment == 'NON COD') _info('NON COD', rupiah(nilaiNonCod)),
+        if (payment == 'DP' || payment == 'POR') _info('Uang muka', rupiah(nilaiDp)),
+        if (payment == 'POR') _info('Sisa transfer', rupiah(nilaiPor)),
+        const Divider(height: 20),
+        Row(children: [
+          const Expanded(child: Text('Total Pesanan', style: TextStyle(fontWeight: FontWeight.bold, color: AppTheme.navy))),
+          Expanded(child: FittedBox(fit: BoxFit.scaleDown, alignment: Alignment.centerRight, child: Text(rupiah(totalPrice), style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold, color: AppTheme.navy)))),
+        ]),
+        const Padding(padding: EdgeInsets.only(top: 6), child: Text('Total mengikuti nominal pembayaran yang diinput. Ongkir tidak ditambahkan otomatis.', style: TextStyle(fontSize: 12, color: Colors.black54))),
+        const SizedBox(height: 16),
+        FilledButton.icon(
+          onPressed: canPreview ? previewOrder : null,
+          icon: const Icon(Icons.visibility_outlined, size: 18),
+          label: Text(_submitting ? 'Menyimpan...' : 'Preview Pesanan'),
+        ),
+        if (_submitting) Padding(padding: const EdgeInsets.only(top: 10), child: LinearProgressIndicator(value: _uploadProgress == 1 ? null : _uploadProgress)),
+      ]),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return SafeArea(
@@ -1662,10 +1953,10 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
               ),
               borderRadius: BorderRadius.vertical(bottom: Radius.circular(24)),
             ),
-            child: const Column(
+            child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
+                const Text(
                   'Tambah Pesanan',
                   style: TextStyle(
                     fontSize: 23,
@@ -1673,17 +1964,34 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
                     color: Colors.white,
                   ),
                 ),
-                SizedBox(height: 5),
-                Text(
-                  'Form pemesanan Meta • Integrasi bertahap',
-                  style: TextStyle(color: Color(0xFFD2E5F7), fontSize: 12),
-                ),
+                const SizedBox(height: 5),
+                Text('${_orderNumber ?? "Memuat nomor"} • META', style: const TextStyle(color: Color(0xFFD2E5F7), fontSize: 12)),
+                const SizedBox(height: 10),
+                ValueListenableBuilder<TextEditingValue>(valueListenable: buyer, builder: (context, _, child) =>
+                  ValueListenableBuilder<TextEditingValue>(valueListenable: phone, builder: (context, _, child) =>
+                    ValueListenableBuilder<TextEditingValue>(valueListenable: address, builder: (context, _, child) {
+                      final stages = [buyer.text.trim().isNotEmpty && RegExp(r'^628[0-9]{7,12}$').hasMatch(phone.text.trim()),
+                        _destination != null && address.text.trim().isNotEmpty, _validCourier, subtotalProduk > 0,
+                        products.every((p) => p.sku != null && amount(p.qty) > 0)];
+                      final count = stages.where((v) => v).length;
+                      return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                        Text('Data utama $count/5 • validasi lengkap saat preview', style: const TextStyle(color: Colors.white, fontSize: 11)),
+                        const SizedBox(height: 5), LinearProgressIndicator(value: count / 5, backgroundColor: const Color(0xFF416589), color: const Color(0xFF61DBA8)),
+                      ]);
+                    }))),
               ],
             ),
           ),
+          if (_draftBusy && _responsibleUserId != null) const LinearProgressIndicator(),
+          if (_pendingDraft != null) Padding(padding: const EdgeInsets.all(10), child: Card(child: Padding(padding: const EdgeInsets.all(12), child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            const Text('Draft pesanan ditemukan', style: TextStyle(fontWeight: FontWeight.bold)),
+            Text(_pendingDraft!['uncertain'] == true ? 'Status simpan perlu diperiksa.' : 'Lanjutkan isian sebelumnya atau mulai baru.'),
+            Row(children: [Expanded(child: FilledButton(onPressed: _draftBusy ? null : _restoreDraft, child: const Text('Lanjutkan'))), const SizedBox(width: 8), Expanded(child: OutlinedButton(onPressed: _draftBusy || _pendingDraft!['uncertain'] == true ? null : _discardDraft, child: const Text('Buang draft')))]),
+          ])))),
+          if (_draftError) const Padding(padding: EdgeInsets.all(6), child: Text('Draft lokal tidak dapat disimpan/dibaca. Jangan tutup aplikasi sebelum menyimpan pesanan.', style: TextStyle(color: Colors.red, fontSize: 11))),
           Expanded(
             child: AbsorbPointer(
-              absorbing: _submitting || _checkingSubmission,
+              absorbing: _submitting || _checkingSubmission || _loadingIdentity || (_draftBusy && _responsibleUserId != null) || _pendingDraft != null,
               child: Form(
               key: _formKey,
               child: ListView(
@@ -1719,87 +2027,32 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
                     dateField('Tanggal Order', orderDate, false),
                     field('Nama Pembeli', buyer),
                     field(
-                      'No. HP (awalan 62)',
+                      'No. HP (awalan 628)',
                       phone,
                       keyboard: TextInputType.phone,
                       formatters: [FilteringTextInputFormatter.digitsOnly],
+                      onChanged: (_) => setState(() {}),
                     ),
+                    Align(alignment: Alignment.centerRight, child: TextButton.icon(onPressed: () async {
+                      final clip = await Clipboard.getData('text/plain');
+                      if (!mounted || clip?.text == null) return;
+                      var number = clip!.text!.replaceAll(RegExp(r'[^0-9]'), '');
+                      if (number.startsWith('0')) number = '62${number.substring(1)}';
+                      if (number.startsWith('8')) number = '62$number';
+                      if (!RegExp(r'^628[0-9]{7,12}$').hasMatch(number)) { showMessage('Nomor WhatsApp tidak valid.'); return; }
+                      setState(() => phone.text = number);
+                    }, icon: const Icon(Icons.content_paste, size: 16), label: const Text('Tempel nomor WhatsApp'))),
                   ]),
 
-                  section('02 · Alamat Pengiriman', [
-                    const Text(
-                      'Cari dan pilih nama wilayah secara berurutan.',
-                      style: TextStyle(fontSize: 12, color: Colors.black54),
-                    ),
-                    const SizedBox(height: 12),
-                    _regionDropdown(
-                      label: 'Provinsi',
-                      selected: _provinceId,
-                      options: _provinces,
-                      loading: _loadingProvinces,
-                      error: _provinceError,
-                      retry: _loadProvinces,
-                      onChanged: _selectProvince,
-                    ),
-                    _regionDropdown(
-                      label: 'Kabupaten / Kota',
-                      selected: _cityId,
-                      options: _cities,
-                      loading: _loadingCities,
-                      enabled: _provinceId != null,
-                      error: _cityError,
-                      retry: _provinceId == null ? null : () => _loadCities(_provinceId!),
-                      onChanged: _selectCity,
-                    ),
-                    _regionDropdown(
-                      label: 'Kecamatan',
-                      selected: _districtId,
-                      options: _districts,
-                      loading: _loadingDistricts,
-                      enabled: _cityId != null,
-                      error: _districtError,
-                      retry: _cityId == null ? null : () => _loadDistricts(_cityId!),
-                      onChanged: _selectDistrict,
-                    ),
-                    _regionDropdown(
-                      label: 'Desa / Kelurahan',
-                      selected: _villageId,
-                      options: _villages,
-                      loading: _loadingVillages,
-                      enabled: _districtId != null,
-                      error: _villageError,
-                      retry: _districtId == null ? null : () => _loadVillages(_districtId!),
-                      onChanged: _selectVillage,
-                    ),
-                    if (_postalCode != null && _postalCode!.isNotEmpty) ...[
-                      Text('Kode Pos: $_postalCode',
-                          style: const TextStyle(fontSize: 12, color: Colors.black54)),
-                      const SizedBox(height: 12),
-                    ],
-                    field('Alamat Lengkap', address, lines: 3),
-                  ]),
+                  section('02 · Alamat Pengiriman', [_addressFields()]),
 
-                  section('03 · Pembayaran', [
-                    DropdownButtonFormField<String>(
-                      initialValue: payment,
-                      decoration: const InputDecoration(
-                        labelText: 'Metode Pembayaran',
-                      ),
-                      items: const [
-                        DropdownMenuItem(value: 'COD', child: Text('COD')),
-                        DropdownMenuItem(
-                          value: 'NON COD',
-                          child: Text('NON COD'),
-                        ),
-                        DropdownMenuItem(
-                          value: 'DP',
-                          child: Text('DP + Sisa COD'),
-                        ),
-                      ],
-                      onChanged: (value) {
-                        if (value != null) _changePayment(value);
-                      },
-                    ),
+                  section('03 · Ekspedisi & Ongkir', [_shippingFields()]),
+
+                  section('04 · Pembayaran', [
+                    Wrap(spacing: 8, runSpacing: 8, children: [
+                      for (final method in ['COD', 'NON COD', 'DP', 'POR'])
+                        ChoiceChip(label: Text(method), selected: payment == method, onSelected: (_) => _changePayment(method)),
+                    ]),
                     const SizedBox(height: 15),
                     if (payment == 'COD')
                       moneyField('Nominal COD (Rp)', cod),
@@ -1809,20 +2062,24 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
                       moneyField('Nominal DP (Rp)', dp),
                       moneyField('Sisa COD (Rp)', cod),
                     ],
+                    if (payment == 'POR') ...[
+                      moneyField('Uang muka (Rp)', dp),
+                      moneyField('Sisa transfer (Rp)', por),
+                    ],
                     const Padding(
                       padding: EdgeInsets.only(bottom: 12),
                       child: Text(
-                        'Nominal metode lain otomatis Rp0. Total harga adalah jumlah nominal pembayaran yang aktif.',
+                        'Isi nominal akhir yang disepakati dengan pembeli. Ongkir hanya informasi dan tidak ditambahkan otomatis.',
                         style: TextStyle(fontSize: 12, color: Colors.black54),
                       ),
                     ),
-                    if (payment == 'NON COD' || payment == 'DP') ...[
+                    if (payment != 'COD') ...[
                       OutlinedButton.icon(
                         onPressed: selectPaymentProof,
                         icon: const Icon(Icons.upload_file),
                         label: Text(
                           paymentProof == null
-                              ? 'Pilih Bukti Transfer'
+                              ? (payment == 'POR' && nilaiDp == 0 ? 'Bukti Transfer (Opsional)' : 'Pilih Bukti Transfer')
                               : 'Ganti Bukti Transfer',
                         ),
                       ),
@@ -1836,7 +2093,7 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
                     ],
                   ]),
 
-                  section('04 · Produk Pesanan', [
+                  section('05 · Produk Pesanan', [
                     const Text(
                       'Kategori, produk, variasi, SKU, dan HPP diambil dari Laravel.',
                       style: TextStyle(fontSize: 12, color: Colors.black54),
@@ -1849,25 +2106,6 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
                       icon: const Icon(Icons.add),
                       label: const Text('Tambah Produk Lagi'),
                     ),
-                  ]),
-
-                  section('05 · Rincian Pesanan', [
-                    _info('Metode Bayar', payment),
-                    _info('COD', rupiah(nilaiCod)),
-                    _info('NON COD', rupiah(nilaiNonCod)),
-                    _info('DP', rupiah(nilaiDp)),
-                    const Divider(),
-                    _info('Total Harga / Nilai Transaksi', rupiah(totalPrice)),
-                    _info('Total HPP Produk', rupiah(totalHpp)),
-                    _info('Admin (3,33% dari COD)', rupiah(totalAdmin)),
-                    _info('Jumlah Produk', '${products.length} jenis'),
-                    const SizedBox(height: 8),
-                    const Text(
-                      'Harga satuan dihitung otomatis: nilai transaksi / total jumlah pcs. '
-                      'Total HPP = jumlah × HPP satuan. Admin dibulatkan ke rupiah terdekat.',
-                      style: TextStyle(fontSize: 11, color: Colors.black54),
-                    ),
-                    const SizedBox(height: 16),
                   ]),
 
                   if (_submissionUncertain) section('Status Pesanan Belum Pasti', [
@@ -1885,16 +2123,7 @@ class _CsAddOrderPageState extends State<CsAddOrderPage> {
                       child: const Text('Saya Sudah Memastikan Belum Tersimpan'),
                     ),
                   ]),
-                  FilledButton.icon(
-                    onPressed: _submitting || _submissionUncertain || _loadingIdentity || _orderNumber == null ? null : previewOrder,
-                    icon: const Icon(Icons.visibility_outlined),
-                    label: Text(_submitting ? 'Menyimpan...' : 'Preview & Simpan Pesanan'),
-                  ),
-                  if (_submitting) const Padding(
-                    padding: EdgeInsets.symmetric(vertical: 10),
-                    child: LinearProgressIndicator(),
-                  ),
-                  const SizedBox(height: 10),
+                  _summaryPanel(),
                   OutlinedButton(
                     onPressed: _submitting ? null : _requestCancel,
                     child: const Text('Kembali ke Pesanan'),

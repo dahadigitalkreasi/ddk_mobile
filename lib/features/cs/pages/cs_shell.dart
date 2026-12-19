@@ -29,6 +29,9 @@ class _CsShellState extends State<CsShell> with WidgetsBindingObserver {
   static const _refreshInterval = Duration(seconds: 20);
 
   int selectedIndex = 0;
+  // Buat halaman ketika pertama dipilih, lalu pertahankan state/formulir.
+  final Set<int> _visitedPages = <int>{0};
+  bool _appResumed = true;
   int _unreadCount = 0;
   bool isLoggingOut = false;
   bool _refreshingUnread = false;
@@ -39,16 +42,28 @@ class _CsShellState extends State<CsShell> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    _appResumed = lifecycle == null || lifecycle == AppLifecycleState.resumed;
     _refreshUnread();
     _inboxChanges = ChatInboxRefreshBus.changes.listen((_) => _refreshUnread());
+    _syncUnreadTimer();
+  }
+
+  void _syncUnreadTimer() {
+    _unreadTimer?.cancel();
+    _unreadTimer = null;
+    if (!mounted || !_appResumed || isLoggingOut) return;
     _unreadTimer = Timer.periodic(_refreshInterval, (_) => _refreshUnread());
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
-      _refreshUnread();
-    }
+    final resumed = state == AppLifecycleState.resumed;
+    if (_appResumed == resumed) return;
+    if (!mounted) return;
+    setState(() => _appResumed = resumed);
+    _syncUnreadTimer();
+    if (resumed) _refreshUnread();
   }
 
   static Map<String, dynamic> _asMap(Object? value) {
@@ -59,11 +74,14 @@ class _CsShellState extends State<CsShell> with WidgetsBindingObserver {
   static int _asInt(Object? value) => int.tryParse('$value') ?? 0;
 
   Future<void> _refreshUnread() async {
-    if (!mounted || isLoggingOut || _refreshingUnread) return;
+    if (!mounted || !_appResumed || isLoggingOut || _refreshingUnread) return;
     _refreshingUnread = true;
     try {
       final token = await _storage.read(key: 'auth_token');
-      if (token == null || token.isEmpty || !mounted || isLoggingOut) return;
+      if (token == null || token.isEmpty || !mounted ||
+          !_appResumed || isLoggingOut) {
+        return;
+      }
 
       final response = await ApiClient.dio.get<dynamic>(
         '/chat-klarifikasi-packing',
@@ -76,7 +94,7 @@ class _CsShellState extends State<CsShell> with WidgetsBindingObserver {
       final body = _asMap(response.data);
       // Field ini disediakan controller Laravel terbaru di level respons utama.
       final rawTotal = body['jumlah_belum_dibaca_total'];
-      if (rawTotal == null || !mounted || isLoggingOut) return;
+      if (rawTotal == null || !mounted || !_appResumed || isLoggingOut) return;
       final total = _asInt(rawTotal);
       if (total != _unreadCount) {
         setState(() => _unreadCount = total < 0 ? 0 : total);
@@ -90,11 +108,15 @@ class _CsShellState extends State<CsShell> with WidgetsBindingObserver {
   }
 
   void changePage(int index) {
-    if (selectedIndex != index) {
-      setState(() => selectedIndex = index);
-    }
-    // Muat kembali ketika masuk/keluar dari menu Chat.
-    if (index == 4 || selectedIndex != 4) {
+    if (selectedIndex == index) return;
+    final previousIndex = selectedIndex;
+    FocusManager.instance.primaryFocus?.unfocus();
+    setState(() {
+      selectedIndex = index;
+      _visitedPages.add(index);
+    });
+    // Muat kembali ketika masuk/keluar dari menu Chat, bukan setiap pindah tab.
+    if (index == 4 || previousIndex == 4) {
       _refreshUnread();
     }
   }
@@ -157,9 +179,7 @@ class _CsShellState extends State<CsShell> with WidgetsBindingObserver {
     } finally {
       if (mounted) {
         setState(() => isLoggingOut = false);
-        if (_unreadTimer?.isActive != true) {
-          _unreadTimer = Timer.periodic(_refreshInterval, (_) => _refreshUnread());
-        }
+        _syncUnreadTimer();
       }
     }
   }
@@ -175,17 +195,34 @@ class _CsShellState extends State<CsShell> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     final pages = <Widget>[
-      CsDashboardPage(onOpenOrders: () => changePage(1)),
-      CsOrdersPage(onAddOrder: () => changePage(2)),
+      CsDashboardPage(
+        onOpenOrders: () => changePage(1),
+        isActive: selectedIndex == 0,
+      ),
+      CsOrdersPage(
+        onAddOrder: () => changePage(2),
+        isActive: selectedIndex == 1,
+      ),
       CsAddOrderPage(onCancel: () => changePage(1)),
-      const CsSummaryPage(),
-      const ChatListPage(),
+      CsSummaryPage(isActive: selectedIndex == 3),
+      ChatListPage(isActive: selectedIndex == 4),
       ProfilePage(onLogout: logout),
     ];
 
     return Scaffold(
       backgroundColor: AppTheme.background,
-      body: IndexedStack(index: selectedIndex, children: pages),
+      body: IndexedStack(
+        index: selectedIndex,
+        children: List<Widget>.generate(
+          pages.length,
+          (index) => TickerMode(
+            enabled: _appResumed && selectedIndex == index,
+            child: _visitedPages.contains(index)
+                ? pages[index]
+                : const SizedBox.shrink(),
+          ),
+        ),
+      ),
       bottomNavigationBar: BottomNavigationBar(
         currentIndex: selectedIndex,
         onTap: changePage,

@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'dart:developer' as developer;
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
+
 import 'package:dio/dio.dart';
 
 class ChatInboxReverbService {
@@ -190,6 +192,7 @@ class ChatInboxReverbService {
           if (channel == channelName) {
             _subscribed = true;
             _setStatus('terhubung');
+            debugPrint('[ChatInboxReverb] Subscribe OK: $channelName');
 
             developer.log(
               'Berhasil subscribe: $channelName',
@@ -215,8 +218,11 @@ class ChatInboxReverbService {
           break;
 
         case 'chat.inbox.berubah':
+        case 'chat.mention.baru':
+        case 'chat.notifikasi.baru':
           if (channel == channelName && _subscribed && !_messages.isClosed) {
-            _messages.add(data);
+            debugPrint('[ChatInboxReverb] Event diterima: $eventName');
+            _messages.add({...data, '_event': eventName});
           }
           break;
 
@@ -319,6 +325,7 @@ class ChatInboxReverbService {
   }
 
   void _setStatus(String value) {
+    debugPrint('[ChatInboxReverb] Status: $value');
     if (!_disposed && !_statuses.isClosed) {
       _statuses.add(value);
     }

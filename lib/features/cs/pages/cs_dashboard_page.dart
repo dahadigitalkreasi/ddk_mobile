@@ -31,6 +31,9 @@ class _CsDashboardPageState extends State<CsDashboardPage>
 
   bool _loading = true;
   bool _refreshing = false;
+  bool _pendingRefresh = false;
+  DateTime? _lastUpdated;
+  bool _ordersLoaded = false;
   String? _error;
   String? _ordersError;
   String _name = 'Customer Service';
@@ -42,21 +45,30 @@ class _CsDashboardPageState extends State<CsDashboardPage>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     CsOrderUpdates.version.addListener(_onOrderCreated);
-    if (widget.isActive) {
+    if (widget.isActive && _appResumed) {
       _loadData();
     }
+    _syncRefreshTimer();
+  }
+
+  // Timer hanya berjalan ketika dashboard terlihat dan aplikasi aktif.
+  void _syncRefreshTimer() {
+    _refreshTimer?.cancel();
+    _refreshTimer = null;
+    if (!mounted || !widget.isActive || !_appResumed) return;
     _refreshTimer = Timer.periodic(_refreshInterval, (_) {
-      if (widget.isActive && _appResumed) {
-        _loadData();
-      }
+      if (mounted && widget.isActive && _appResumed) _loadData();
     });
   }
 
   @override
   void didUpdateWidget(covariant CsDashboardPage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!oldWidget.isActive && widget.isActive && _appResumed) {
-      _loadData();
+    if (oldWidget.isActive != widget.isActive) {
+      _syncRefreshTimer();
+      if (!oldWidget.isActive && widget.isActive && _appResumed) {
+        _loadData();
+      }
     }
   }
 
@@ -64,13 +76,14 @@ class _CsDashboardPageState extends State<CsDashboardPage>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     final wasResumed = _appResumed;
     _appResumed = state == AppLifecycleState.resumed;
+    if (wasResumed != _appResumed) _syncRefreshTimer();
     if (!wasResumed && _appResumed && widget.isActive) {
       _loadData();
     }
   }
 
   void _onOrderCreated() {
-    if (mounted) {
+    if (mounted && widget.isActive && _appResumed) {
       _loadData();
     }
   }
@@ -98,43 +111,28 @@ class _CsDashboardPageState extends State<CsDashboardPage>
     return Map<String, dynamic>.from(data);
   }
 
-  Future<Map<String, dynamic>> _getDashboard(
-    String token,
-    String? userId,
-  ) async {
-    try {
-      return await _getJson('/dashboard/cs', token);
-    } on DioException catch (e) {
-      // Dokumentasi menyebut /dashboard/cs, tetapi contoh mencantumkan /dashboard/cs/{id}.
-      // Hanya coba versi ber-ID jika route pertama benar-benar tidak ditemukan.
-      if (e.response?.statusCode != 404 || userId == null || userId.isEmpty) {
-        rethrow;
-      }
-      return _getJson('/dashboard/cs/${Uri.encodeComponent(userId)}', token);
-    }
-  }
-
   Future<void> _loadData() async {
-    if (_refreshing) return;
+    if (!mounted || !widget.isActive || !_appResumed) return;
+    if (_refreshing) {
+      _pendingRefresh = true;
+      return;
+    }
     _refreshing = true;
     if (mounted) {
       setState(() {
         _loading = _dashboard == null;
-        _error = null;
-        _ordersError = null;
       });
     }
 
     try {
       final token = await _storage.read(key: 'auth_token');
-      final userId = await _storage.read(key: 'user_id');
       final name = await _storage.read(key: 'username');
       if (token == null || token.isEmpty) {
         throw StateError('Sesi login tidak ditemukan. Silakan login ulang.');
       }
 
       // Data kartu dashboard tidak bergantung pada keberhasilan daftar terbaru.
-      final response = await _getDashboard(token, userId);
+      final response = await _getJson('/dashboard/cs', token);
       if (response['success'] != true || response['data'] is! Map) {
         throw const FormatException('Data dashboard dari API tidak valid.');
       }
@@ -144,10 +142,13 @@ class _CsDashboardPageState extends State<CsDashboardPage>
       if (!mounted) return;
       setState(() {
         _dashboard = dashboard;
+        _lastUpdated = DateTime.now();
+        _error = null;
         if (name != null && name.trim().isNotEmpty) _name = name.trim();
         _loading = false;
       });
 
+      if (!mounted || !widget.isActive || !_appResumed) return;
       try {
         final ordersResponse = await _getJson('/pesanan', token);
         final raw = ordersResponse['data'];
@@ -162,13 +163,17 @@ class _CsDashboardPageState extends State<CsDashboardPage>
         if (mounted) {
           setState(() {
             _recentOrders = orders;
+            _ordersLoaded = true;
             _ordersError = null;
           });
         }
       } catch (e) {
         if (mounted) {
           setState(() {
-            _recentOrders = [];
+            if (_isAuthError(e)) {
+              _recentOrders = [];
+              _ordersLoaded = false;
+            }
             _ordersError = _readableError(e);
           });
         }
@@ -176,13 +181,35 @@ class _CsDashboardPageState extends State<CsDashboardPage>
     } catch (e) {
       if (mounted) {
         setState(() {
+          if (_isAuthError(e) || e is StateError) {
+            _dashboard = null;
+            _lastUpdated = null;
+            _recentOrders = [];
+            _ordersLoaded = false;
+          }
           _error = _readableError(e);
           _loading = false;
         });
       }
     } finally {
       _refreshing = false;
+      if (mounted) setState(() {});
+      final rerun = _pendingRefresh;
+      _pendingRefresh = false;
+      if (rerun && mounted && widget.isActive && _appResumed) {
+        unawaited(_loadData());
+      }
     }
+  }
+
+  bool _isAuthError(Object e) => e is DioException &&
+      (e.response?.statusCode == 401 || e.response?.statusCode == 403);
+
+  String _updateLabel() {
+    final t = _lastUpdated;
+    if (t == null) return 'Belum diperbarui';
+    String two(int n) => n.toString().padLeft(2, '0');
+    return 'Diperbarui ${two(t.day)}/${two(t.month)} ${two(t.hour)}:${two(t.minute)}:${two(t.second)}';
   }
 
   String _readableError(Object error) {
@@ -237,15 +264,48 @@ class _CsDashboardPageState extends State<CsDashboardPage>
                       ),
                     ],
                   ),
+                  Text('Bulan berjalan (waktu server) • ${_updateLabel()}',
+                    style: const TextStyle(fontSize: 11, color: Color(0xFF708095))),
                   const SizedBox(height: 10),
+                  if (_refreshing && !_loading) const LinearProgressIndicator(minHeight: 2),
                   if (_loading)
                     const Padding(
                       padding: EdgeInsets.symmetric(vertical: 38),
                       child: Center(child: CircularProgressIndicator()),
                     )
-                  else if (_error != null)
+                  else if (_error != null && _dashboard == null)
                     _ErrorPanel(message: _error!, onRetry: _loadData)
                   else if (_dashboard != null) ...[
+                    if (_error != null) ...[
+                      _ErrorPanel(message: 'Data terakhir ditampilkan. ${_error!}', onRetry: _loadData),
+                      const SizedBox(height: 10),
+                    ],
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(17),
+                      decoration: BoxDecoration(
+                        color: AppTheme.navy,
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(color: const Color(0xFFE5EBF2)),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text('Omzet bulan ini', style: TextStyle(
+                            color: Color(0xFFD2E5F7), fontSize: 12,
+                          )),
+                          const SizedBox(height: 8),
+                          Text(_rupiah(_dashboard!.omzet), style: const TextStyle(
+                            fontSize: 26, fontWeight: FontWeight.bold,
+                            color: Colors.white,
+                          )),
+                          const SizedBox(height: 7),
+                          const Text('Seluruh pesanan sesuai cakupan API dashboard',
+                            style: TextStyle(fontSize: 11, color: Color(0xFFD2E5F7))),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 12),
                     Row(children: [
                       Expanded(child: _StatCard(
                         title: 'Total Pesanan',
@@ -277,44 +337,23 @@ class _CsDashboardPageState extends State<CsDashboardPage>
                         iconColor: const Color(0xFF0B8B65),
                       )),
                     ]),
-                    const SizedBox(height: 15),
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(17),
-                      decoration: BoxDecoration(
-                        color: Colors.white,
-                        borderRadius: BorderRadius.circular(16),
-                        border: Border.all(color: const Color(0xFFE5EBF2)),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          const Text('Total Omzet', style: TextStyle(
-                            color: Color(0xFF708095), fontSize: 12,
-                          )),
-                          const SizedBox(height: 8),
-                          Text(_rupiah(_dashboard!.omzet), style: const TextStyle(
-                            fontSize: 26, fontWeight: FontWeight.bold,
-                            color: AppTheme.navy,
-                          )),
-                          const SizedBox(height: 7),
-                          const Text('Pesanan Meta sesuai cakupan API dashboard CS',
-                            style: TextStyle(fontSize: 11, color: Colors.black45)),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 22),
+                    const SizedBox(height: 20),
                     Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-                      const Text('Pesanan Terbaru', style: TextStyle(
+                      const Expanded(child: Text('Pesanan Terbaru', style: TextStyle(
                         fontSize: 17, fontWeight: FontWeight.bold,
                         color: AppTheme.navy,
-                      )),
+                      ))),
                       TextButton(onPressed: widget.onOpenOrders, child: const Text('Lihat Semua')),
                     ]),
                     const SizedBox(height: 5),
-                    if (_ordersError != null)
-                      _ErrorPanel(message: _ordersError!, onRetry: _loadData)
-                    else if (_recentOrders.isEmpty)
+                    const Text('Lintas periode • 3 pesanan terakhir', style: TextStyle(fontSize: 11, color: Color(0xFF708095))),
+                    if (_ordersError != null) ...[
+                      _ErrorPanel(message: _ordersError!, onRetry: _loadData),
+                      const SizedBox(height: 8),
+                    ],
+                    if (!_ordersLoaded && _refreshing)
+                      const Padding(padding: EdgeInsets.all(16), child: Center(child: CircularProgressIndicator()))
+                    else if (_ordersLoaded && _recentOrders.isEmpty)
                       const Padding(
                         padding: EdgeInsets.symmetric(vertical: 20),
                         child: Center(child: Text('Belum ada pesanan Meta untuk akun ini.')),
@@ -325,7 +364,7 @@ class _CsDashboardPageState extends State<CsDashboardPage>
                           orderNumber: order.noPesanan,
                           buyer: order.namaPembeli,
                           price: _rupiah(order.totalHarga),
-                          status: order.status,
+                          status: order.status == 'kirim' ? 'dikirim' : order.status,
                           statusColor: _statusColor(order.status),
                         ),
                         const SizedBox(height: 9),
@@ -344,6 +383,7 @@ class _CsDashboardPageState extends State<CsDashboardPage>
   Color _statusColor(String status) {
     switch (status.toLowerCase()) {
       case 'proses': return const Color(0xFFA65A04);
+      case 'dikirim':
       case 'kirim': return const Color(0xFF1873B4);
       case 'selesai': return const Color(0xFF0B8B65);
       case 'batal': return const Color(0xFFB42318);
@@ -382,9 +422,9 @@ class _CsDashboardPageState extends State<CsDashboardPage>
               ],
             )),
             IconButton(
-              onPressed: () => ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(content: Text('Notifikasi akan tersedia nanti.'))),
-              icon: const Icon(Icons.notifications_none, color: Colors.white),
+              tooltip: 'Perbarui dashboard',
+              onPressed: _refreshing ? null : _loadData,
+              icon: const Icon(Icons.refresh, color: Colors.white),
             ),
           ]),
           const SizedBox(height: 22),
@@ -430,9 +470,13 @@ class _CsDashboardData {
   });
 
   factory _CsDashboardData.fromJson(Map<String, dynamic> json) {
-    num number(Object? value) => value is num
-        ? value
-        : num.tryParse(value?.toString() ?? '') ?? 0;
+    num number(Object? value) {
+      final result = value is num ? value : num.tryParse(value?.toString() ?? '');
+      if (result == null || !result.isFinite) {
+        throw const FormatException('Nominal dashboard tidak lengkap.');
+      }
+      return result;
+    }
     return _CsDashboardData(
       totalPesanan: number(json['totalPesanan']).toInt(),
       dalamProses: number(json['proses']).toInt(),

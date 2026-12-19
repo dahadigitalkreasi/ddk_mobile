@@ -34,6 +34,8 @@ class _CsSummaryPageState extends State<CsSummaryPage>
   DateTime? _lastUpdated;
 
   bool _hasLoadedOnce = false;
+  bool _ordersLoaded = false;
+  bool _historyExpanded = false;
   bool _pendingRefresh = false;
   static const _refreshInterval = Duration(seconds: 30);
 
@@ -76,7 +78,7 @@ class _CsSummaryPageState extends State<CsSummaryPage>
     WidgetsBinding.instance.addObserver(this);
     CsOrderUpdates.version.addListener(_onOrderCreated);
     _configureAutoRefresh();
-    _load();
+    if (widget.isActive && _appResumed) _load();
   }
 
   @override
@@ -109,6 +111,7 @@ class _CsSummaryPageState extends State<CsSummaryPage>
   }
 
   Future<void> _load({bool silent = false}) async {
+    if (!mounted || !widget.isActive || !_appResumed) return;
     if (_refreshing) {
       // Jangan hilangkan pembaruan yang terjadi saat permintaan masih berjalan.
       _pendingRefresh = true;
@@ -154,14 +157,19 @@ class _CsSummaryPageState extends State<CsSummaryPage>
         }
       } catch (error) {
         final urgent = _isAuthError(error);
-        if (mounted &&
-            requestId == _requestId &&
-            (!silent || _summary == null || urgent)) {
-          setState(() => _summaryError = _readableError(error));
+        if (mounted && requestId == _requestId) {
+          setState(() {
+            if (urgent) {
+              _summary = null;
+              _lastUpdated = null;
+            }
+            _summaryError = _readableError(error);
+          });
         }
         debugPrint('Ringkasan CS gagal diperbarui: $error');
       }
 
+      if (!mounted || !widget.isActive || !_appResumed) return;
       try {
         final response = await _fetch('/pesanan', token);
         if (response['success'] != true || response['data'] is! List) {
@@ -181,24 +189,33 @@ class _CsSummaryPageState extends State<CsSummaryPage>
         if (mounted && requestId == _requestId) {
           setState(() {
             _orders = items.take(10).toList();
+            _ordersLoaded = true;
             _ordersError = null;
             _hasLoadedOnce = true;
           });
         }
       } catch (error) {
         final urgent = _isAuthError(error);
-        if (mounted &&
-            requestId == _requestId &&
-            (!silent || !_hasLoadedOnce || urgent)) {
-          setState(() => _ordersError = _readableError(error));
+        if (mounted && requestId == _requestId) {
+          setState(() {
+            if (urgent) {
+              _orders = [];
+              _ordersLoaded = false;
+            }
+            _ordersError = _readableError(error);
+          });
         }
         debugPrint('Riwayat CS gagal diperbarui: $error');
       }
     } catch (error) {
-      if (mounted &&
-          requestId == _requestId &&
-          (!silent || !_hasLoadedOnce || _isAuthError(error))) {
+      if (mounted && requestId == _requestId) {
         setState(() {
+          if (error is StateError || _isAuthError(error)) {
+            _summary = null;
+            _lastUpdated = null;
+            _orders = [];
+            _ordersLoaded = false;
+          }
           _summaryError = _readableError(error);
           _ordersError = _readableError(error);
         });
@@ -244,11 +261,11 @@ class _CsSummaryPageState extends State<CsSummaryPage>
 
   String _lastUpdateLabel() {
     if (_lastUpdated == null) {
-      return 'Memuat data terbaru...';
+      return _loading ? 'Memuat data terbaru...' : 'Belum diperbarui';
     }
     final t = _lastUpdated!;
     String two(int n) => n.toString().padLeft(2, '0');
-    return 'Diperbarui ${two(t.hour)}:${two(t.minute)}:${two(t.second)}';
+    return 'Diperbarui ${two(t.day)}/${two(t.month)} ${two(t.hour)}:${two(t.minute)}:${two(t.second)}';
   }
 
   String _rupiah(num value) {
@@ -424,9 +441,9 @@ class _CsSummaryPageState extends State<CsSummaryPage>
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  if (_loading) const LinearProgressIndicator(),
+                  if (_loading || _refreshing) const LinearProgressIndicator(minHeight: 2),
                   if (_summaryError != null)
-                    _panel('Status Ringkasan', _errorBox(_summaryError!)),
+                    _panel('Status Ringkasan', _errorBox(summary == null ? _summaryError! : 'Data terakhir ditampilkan. ${_summaryError!}')),
                   Row(
                     children: [
                       const Expanded(
@@ -447,7 +464,7 @@ class _CsSummaryPageState extends State<CsSummaryPage>
                     ],
                   ),
                   Text(
-                    _lastUpdateLabel(),
+                    'Bulan berjalan (waktu server) • ${_lastUpdateLabel()}',
                     style: const TextStyle(
                       fontSize: 11,
                       color: Color(0xFF708095),
@@ -476,34 +493,32 @@ class _CsSummaryPageState extends State<CsSummaryPage>
                     ],
                   ),
                   const SizedBox(height: 10),
-                  Row(
+                  _panel('Omzet pesanan valid', Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Expanded(
-                        child: _statCard(
-                          'Omzet',
-                          summary == null ? '-' : _rupiah(summary.omzet),
-                          Icons.payments_outlined,
-                          AppTheme.primary,
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: _statCard(
-                          'Dibatalkan',
-                          '${summary?.pesananBatal ?? '-'}',
-                          Icons.cancel_outlined,
-                          const Color(0xFFB42332),
-                        ),
-                      ),
+                      Text(summary == null ? '—' : _rupiah(summary.omzet),
+                        style: const TextStyle(fontSize: 25, fontWeight: FontWeight.bold, color: AppTheme.navy)),
+                      const SizedBox(height: 8),
+                      const Text('Tidak termasuk batal dan affiliate', style: TextStyle(fontSize: 11, color: Color(0xFF708095))),
                     ],
-                  ),
+                  )),
+                  _panel('Pesanan batal', Row(children: [
+                    const Icon(Icons.cancel_outlined, color: Color(0xFFB42332)),
+                    const SizedBox(width: 10),
+                    Expanded(child: Text('${summary?.pesananBatal ?? '—'} pesanan', style: const TextStyle(fontWeight: FontWeight.bold, color: AppTheme.navy))),
+                    Text(summary == null || summary.totalPesanan <= 0 ? '—' : '${(summary.pesananBatal / summary.totalPesanan * 100).toStringAsFixed(1)}%', style: const TextStyle(color: Color(0xFFB42332), fontWeight: FontWeight.w600)),
+                  ])),
                   const SizedBox(height: 18),
                   _panel(
                     'Distribusi Status Pesanan',
-                    Column(
-                      children: _statuses.map((status) {
-                        final count = summary?.distribusiPesanan[status] ?? 0;
-                        final total = summary?.totalPesanan ?? 0;
+                    summary == null ? const Text('Data distribusi belum tersedia.') : Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text('Persentase terhadap total pesanan; status di luar daftar ini tidak ditampilkan.', style: TextStyle(fontSize: 11, color: Color(0xFF708095))),
+                        const SizedBox(height: 12),
+                        ..._statuses.map((status) {
+                        final count = summary.distribusiPesanan[status] ?? 0;
+                        final total = summary.totalPesanan;
                         final percentage = total <= 0
                             ? 0.0
                             : (count / total).clamp(0.0, 1.0).toDouble();
@@ -523,7 +538,7 @@ class _CsSummaryPageState extends State<CsSummaryPage>
                                     ),
                                   ),
                                   Text(
-                                    '$count pesanan',
+                                    '$count • ${(percentage * 100).toStringAsFixed(1)}%',
                                     style: const TextStyle(
                                       fontSize: 11,
                                       color: Colors.black54,
@@ -546,14 +561,22 @@ class _CsSummaryPageState extends State<CsSummaryPage>
                             ],
                           ),
                         );
-                      }).toList(),
+                      }),
+                      ],
                     ),
                   ),
                   _panel(
                     'Riwayat Pesanan Terbaru',
-                    _ordersError != null
-                        ? _errorBox(_ordersError!)
-                        : _orders.isEmpty
+                    Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                      const Text('Lintas periode • maksimal 10 pesanan terakhir', style: TextStyle(fontSize: 11, color: Color(0xFF708095))),
+                      if (_ordersError != null) _errorBox(_ordersError!),
+                      if (!_ordersLoaded && _refreshing) const LinearProgressIndicator(minHeight: 2),
+                      if (_ordersLoaded)
+                        TextButton.icon(onPressed: () => setState(() => _historyExpanded = !_historyExpanded),
+                          icon: Icon(_historyExpanded ? Icons.expand_less : Icons.expand_more),
+                          label: Text(_historyExpanded ? 'Sembunyikan riwayat' : 'Lihat riwayat (${_orders.length})')),
+                      if (_historyExpanded && _ordersLoaded)
+                        _orders.isEmpty
                         ? Text(
                             _loading
                                 ? 'Memuat riwayat...'
@@ -625,33 +648,15 @@ class _CsSummaryPageState extends State<CsSummaryPage>
                                 )
                                 .toList(),
                           ),
+                    ]),
                   ),
                   _panel(
                     'Lead & Biaya Iklan',
-                    const Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Icon(
-                          Icons.campaign_outlined,
-                          size: 34,
-                          color: AppTheme.primary,
-                        ),
-                        SizedBox(height: 10),
-                        Text(
-                          'Data Advertiser belum tersedia',
-                          style: TextStyle(fontWeight: FontWeight.bold),
-                        ),
-                        SizedBox(height: 7),
-                        Text(
-                          'Lead, biaya iklan, CPC, CPO, dan rasio konversi akan ditampilkan setelah sistem Advertiser terintegrasi.',
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: Colors.black54,
-                            height: 1.5,
-                          ),
-                        ),
-                      ],
-                    ),
+                    const Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                      Icon(Icons.info_outline, color: AppTheme.primary, size: 20),
+                      SizedBox(width: 9),
+                      Expanded(child: Text('Belum tersedia dari API Advertiser. Lead, biaya iklan, CPC, CPO dan konversi belum dihitung.', style: TextStyle(fontSize: 12, color: Colors.black54, height: 1.4))),
+                    ]),
                   ),
                   const SizedBox(height: 10),
                 ],
@@ -684,15 +689,23 @@ class _SummaryData {
   });
 
   factory _SummaryData.fromJson(Map<String, dynamic> json) {
+    num requiredNumber(Object? value) {
+      final result = value is num ? value : num.tryParse(value?.toString() ?? '');
+      if (result == null || !result.isFinite) {
+        throw const FormatException('Nominal ringkasan tidak lengkap.');
+      }
+      return result;
+    }
     final raw = json['distribusiPesanan'];
-    final distribution = raw is Map
-        ? Map<String, dynamic>.from(raw)
-        : <String, dynamic>{};
+    if (raw is! Map) {
+      throw const FormatException('Distribusi status belum tersedia.');
+    }
+    final distribution = Map<String, dynamic>.from(raw);
     return _SummaryData(
-      totalPesanan: _asInt(json['totalPesanan']),
-      pesananValid: _asInt(json['pesananValid']),
-      pesananBatal: _asInt(json['pesananBatal']),
-      omzet: _asNum(json['omzet']),
+      totalPesanan: requiredNumber(json['totalPesanan']).toInt(),
+      pesananValid: requiredNumber(json['pesananValid']).toInt(),
+      pesananBatal: requiredNumber(json['pesananBatal']).toInt(),
+      omzet: requiredNumber(json['omzet']),
       distribusiPesanan: {
         for (final status in [
           'proses',
@@ -701,7 +714,7 @@ class _SummaryData {
           'selesai',
           'batal',
         ])
-          status: _asInt(distribution[status]),
+          status: _asInt(status == 'dikirim' ? (distribution['dikirim'] ?? distribution['kirim']) : distribution[status]),
       },
     );
   }

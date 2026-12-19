@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import '../../../app/app_theme.dart';
@@ -34,46 +35,62 @@ class _PackingDashboardPageState extends State<PackingDashboardPage>
   bool _loading = true;
   bool _refreshing = false;
   bool _hasLoadedOnce = false;
+  bool _appResumed = true;
   String? _error;
   String _platform = '';
   int _requestId = 0;
+  CancelToken? _activeRequestCancel;
   Timer? _autoRefreshTimer;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _loadDashboard();
+    if (widget.isActive) _loadDashboard();
     // Poll hanya ketika tab Beranda aktif agar tidak membebani API.
     _configureAutoRefresh();
   }
 
   void _configureAutoRefresh() {
     _autoRefreshTimer?.cancel();
-    if (!widget.isActive) return;
+    if (!widget.isActive || !_appResumed) return;
     _autoRefreshTimer = Timer.periodic(const Duration(seconds: 30), (_) {
-      if (mounted && !_loading && !_refreshing) {
+      if (mounted && widget.isActive && _appResumed && !_loading && !_refreshing) {
         _loadDashboard(silent: true);
       }
     });
+  }
+
+  void _stopInactiveRequest(String reason) {
+    // Respons lama tidak boleh mengubah dashboard setelah tab ditinggalkan.
+    _requestId++;
+    _activeRequestCancel?.cancel(reason);
+    _activeRequestCancel = null;
+    _refreshing = false;
   }
 
   @override
   void didUpdateWidget(covariant PackingDashboardPage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.isActive != oldWidget.isActive) {
+      if (!widget.isActive) _stopInactiveRequest('Dashboard tab inactive');
       _configureAutoRefresh();
-      if (widget.isActive) {
+      if (widget.isActive && _appResumed) {
         // Segera refresh ketika kembali dari Foto Meta / Scan Kirim.
-        _loadDashboard(silent: true);
+        _loadDashboard(silent: _hasLoadedOnce);
       }
     }
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed && widget.isActive && !_loading && !_refreshing) {
-      _loadDashboard(silent: true);
+    final resumed = state == AppLifecycleState.resumed;
+    if (_appResumed == resumed) return;
+    _appResumed = resumed;
+    if (!resumed) _stopInactiveRequest('Application not resumed');
+    _configureAutoRefresh();
+    if (resumed && widget.isActive && !_loading && !_refreshing) {
+      _loadDashboard(silent: _hasLoadedOnce);
     }
   }
 
@@ -109,8 +126,13 @@ class _PackingDashboardPageState extends State<PackingDashboardPage>
   }
 
   Future<void> _loadDashboard({bool silent = false}) async {
-    if (_refreshing) return;
+    if (_refreshing || !mounted || !widget.isActive || !_appResumed) return;
     final requestId = ++_requestId;
+    final cancelToken = CancelToken();
+    _activeRequestCancel = cancelToken;
+    final watch = kProfileMode ? (Stopwatch()..start()) : null;
+    int? storageMs;
+    int? apiMs;
     if (mounted) {
       setState(() {
         _refreshing = true;
@@ -123,18 +145,21 @@ class _PackingDashboardPageState extends State<PackingDashboardPage>
     try {
       final token = await _storage.read(key: 'auth_token');
       final platform = await _storage.read(key: 'user_platform');
+      storageMs = watch?.elapsedMilliseconds;
       if (token == null || token.isEmpty) {
         throw Exception('Sesi login tidak tersedia. Silakan login kembali.');
       }
 
       final response = await ApiClient.dio.get<dynamic>(
         '/packing/dashboard',
+        cancelToken: cancelToken,
         options: Options(headers: {
           'Authorization': 'Bearer $token',
           'Accept': 'application/json',
         }),
       );
 
+      apiMs = watch == null ? null : watch.elapsedMilliseconds - (storageMs ?? 0);
       final result = _asMap(response.data);
       if (result['success'] != true) {
         throw Exception(result['message']?.toString() ??
@@ -144,7 +169,10 @@ class _PackingDashboardPageState extends State<PackingDashboardPage>
         throw const FormatException('Format data Dashboard Packing tidak sesuai API.');
       }
       final data = _asMap(result['data']);
-      if (!mounted || requestId != _requestId) return;
+      if (!mounted || requestId != _requestId ||
+          !widget.isActive || !_appResumed) {
+        return;
+      }
       setState(() {
         _totalMenunggu = _asInt(data['totalMenunggu']);
         _siapDikirim = _asInt(data['siapDikirim']);
@@ -155,7 +183,10 @@ class _PackingDashboardPageState extends State<PackingDashboardPage>
         _error = null;
       });
     } catch (error) {
-      if (!mounted || requestId != _requestId) return;
+      if (!mounted || requestId != _requestId ||
+          !widget.isActive || !_appResumed) {
+        return;
+      }
       final status = error is DioException ? error.response?.statusCode : null;
       // Error otorisasi harus tetap diberitahukan walaupun data cache ada.
       final isAuthError = status == 401 || status == 403 ||
@@ -170,10 +201,18 @@ class _PackingDashboardPageState extends State<PackingDashboardPage>
           '(silent=$silent, status=${status ?? '-'}): $error');
     } finally {
       if (mounted && requestId == _requestId) {
+        _activeRequestCancel = null;
         setState(() {
           _loading = false;
           _refreshing = false;
         });
+      }
+      if (watch != null) {
+        watch.stop();
+        debugPrint('[PackingDashPerf] fetch: total=${watch.elapsedMilliseconds}ms; '
+            'storage=${storageMs ?? '-'}ms; api=${apiMs ?? '-'}ms; '
+            'silent=$silent; active=${widget.isActive}; '
+            'cancelled=${cancelToken.isCancelled}');
       }
     }
   }
@@ -323,7 +362,7 @@ class _PackingDashboardPageState extends State<PackingDashboardPage>
 
   @override
   void dispose() {
-    _requestId++;
+    _stopInactiveRequest('Dashboard disposed');
     _autoRefreshTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
